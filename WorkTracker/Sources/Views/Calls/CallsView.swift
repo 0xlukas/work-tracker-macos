@@ -175,9 +175,18 @@ struct CallFilter: Equatable {
 
 struct CallsView: View {
     @Environment(CallControl.self) private var callControl
-    @State private var period = CallPeriod(scope: .month, containing: Date())
+    @State private var period: CallPeriod
     @State private var filter = CallFilter()
     @State private var loggingEarlier = false
+    /// Week, month, year, all or custom, kept across launches; it opens on the current one.
+    @AppStorage("callsPeriodScope") private var storedScope = CallPeriod.Scope.month
+
+    init() {
+        let scope = UserDefaults.standard.string(forKey: "callsPeriodScope").flatMap(CallPeriod.Scope.init(rawValue:)) ?? .month
+        _period = State(initialValue: scope == .custom
+                        ? CallPeriod(from: Date().addingDays(-29), to: Date())
+                        : CallPeriod(scope: scope, containing: Date()))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -245,6 +254,7 @@ struct CallsView: View {
         .sheet(isPresented: $loggingEarlier) {
             CallEditSheet(call: nil)
         }
+        .onChange(of: period.scope) { _, scope in storedScope = scope }
     }
 
     private func choose(_ scope: CallPeriod.Scope) {
@@ -356,14 +366,14 @@ private struct CallsReport: View {
 
                     if !shown.isEmpty {
                         timeline(shown)
-                        HStack(alignment: .top, spacing: 16) {
+                        CardRow(spacing: 16) {
                             weekdays(shown)
                             hours(shown)
                         }
                         recurring(shown)
                     }
 
-                    HStack(alignment: .top, spacing: 16) {
+                    CardRow(spacing: 16) {
                         breakdown(tr("By Caller"), field: \.caller, selection: $filter.caller,
                                   groups: CallReport.byCaller(calls.filter { filter.matches($0, ignoring: \.caller) }),
                                   empty: tr("Unknown"))
@@ -380,6 +390,7 @@ private struct CallsReport: View {
                     callList(shown)
                 }
             }
+            .pageContentWidth()
             .padding(24)
         }
         .toolbar {
@@ -449,7 +460,7 @@ private struct CallsReport: View {
         let before = period.previous == nil ? nil : CallReport.total(previousCalls.filter { call in
             filter.matches(call) && cutoff.map { call.date < $0 } != false
         })
-        return HStack(alignment: .top, spacing: 12) {
+        return EvenGrid(minItemWidth: 170, spacing: 12) {
             statCard(tr("Calls"), value: "\(total.count)", icon: "phone.fill", color: .accentColor,
                      detail: before.map { versus(Self.signed(total.count - $0.count), partial: cutoff != nil) })
             statCard(tr("Time on Calls"), value: CallStats.formatEstimate(minutes: total.estimatedMinutes),

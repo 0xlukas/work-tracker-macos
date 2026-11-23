@@ -387,6 +387,80 @@ final class AssistantToolTests: XCTestCase {
         XCTAssertEqual(try app.call("list_calls", ["from": "today"])["count"] as? Int, 1)
         XCTAssertEqual(app.failure("delete_calls", ["ids": [id]]), "No call with id \(id). Nothing was deleted.")
     }
+
+    func testContext() throws {
+        let app = try Assistant()
+        app.preferences.callTrackingEnabled = true
+        app.preferences.callDepartments = ["Credit"]
+        let alpha = app.project("Alpha"), old = app.project("Old", archived: true)
+        let segment = app.entry(day(10, 22), 8, 12, alpha, note: "Review | plan")
+        app.entry(day(10, 2), 8, 9, old)
+        _ = try app.call("set_absences", ["from": "2026-12-21", "to": "2026-12-23", "category": "vacation"])
+        _ = try app.call("set_absences", ["from": "2026-10-05", "category": "sick", "half_day": true])
+        _ = try app.call("log_call", ["caller": "Meier", "topic": "Mortgage", "length": "medium", "department": "Credit", "at": "09:30"])
+
+        let markdown = try XCTUnwrap(try app.tools.call("get_context", ToolArguments()) as? String)
+        for expected in ["# Work Tracker: working time", "## About this data", "## Balances", "| This week |",
+                         "**All-time balance: ", "## This year by month", "| 2026-10 |", "## Work schedule and settings",
+                         "## Vacation 2026", "remaining 22 days", "| 2026-12-21 | 2026-12-23 | Vacation | 3 |",
+                         "| 2026-10-05 | 2026-10-05 | Sick (half day) | 0.5 |", "## Days without entries",
+                         "## Projects", "| Old | archived |", "## Time entries 2026-09-23 to 2026-10-23",
+                         "Review \\| plan", "## Calls", "| This month | 1 | 0 | 1 | 0 |", "| Credit | 1 | 0 |"] {
+            XCTAssertTrue(markdown.contains(expected), "missing \(expected) in\n\(markdown)")
+        }
+        XCTAssertFalse(markdown.contains("Meier") || markdown.contains("Mortgage"), "callers and topics can name people")
+        XCTAssertTrue(markdown.contains(try XCTUnwrap(segment.syncID?.uuidString)), "entries carry their sync IDs")
+        XCTAssertTrue(markdown.contains(try XCTUnwrap(alpha.syncID?.uuidString)), "projects carry their sync IDs")
+
+        let json = try XCTUnwrap(try app.tools.call("get_context", ToolArguments(["format": "json", "entry_days": 1])) as? [String: Any])
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(json))
+        XCTAssertEqual((json["entries"] as? [String: Any])?["count"] as? Int, 0, "only today")
+        let calls = try XCTUnwrap(json["calls_this_year"] as? [String: Any])
+        XCTAssertNil(calls["callers"])
+        XCTAssertNil(calls["topics"])
+        XCTAssertNotNil(calls["by_department"])
+        XCTAssertNotNil(app.failure("get_context", ["entry_days": 0]))
+        XCTAssertNotNil(app.failure("get_context", ["format": "pdf"]))
+
+        app.preferences.callTrackingEnabled = false
+        XCTAssertFalse(try XCTUnwrap(try app.tools.call("get_context", ToolArguments()) as? String).contains("## Calls"),
+                       "calls only while they're tracked")
+    }
+}
+
+extension AssistantToolTests {
+    /// Runs follow the calculator: a scheduled Saturday without an absence and a half-day
+    /// holiday break a run, a weekend or a full holiday doesn't.
+    func testContextAbsenceRunsFollowTheSchedule() throws {
+        let app = try Assistant()
+        _ = try app.call("set_schedule", ["effective_from": "initial", "hours": [8, 8, 8, 8, 8, 4, 0]])
+        // Fri 6 and Mon 9 November; Saturday 7 is scheduled and not off.
+        _ = try app.call("set_absences", ["from": "2026-11-06", "category": "vacation"])
+        _ = try app.call("set_absences", ["from": "2026-11-09", "category": "vacation"])
+        // Wed 23 to Mon 28 December: 24, 25 and the scheduled Saturday 26 (Stephanstag) are
+        // full holidays, so the two days off are one run.
+        _ = try app.call("set_absences", ["from": "2026-12-23", "to": "2026-12-28", "category": "vacation"])
+        let markdown = try XCTUnwrap(try app.tools.call("get_context", ToolArguments()) as? String)
+        XCTAssertTrue(markdown.contains("| 2026-11-06 | 2026-11-06 | Vacation | 1 |"), markdown)
+        XCTAssertTrue(markdown.contains("| 2026-11-09 | 2026-11-09 | Vacation | 1 |"), markdown)
+        XCTAssertTrue(markdown.contains("| 2026-12-23 | 2026-12-28 | Vacation | 2 |"), markdown)
+    }
+
+    func testTestBuildsUseTheirOwnCalendar() {
+        XCTAssertNotEqual(CalendarSync.calendarTitle, "Work Tracker", "only the installed app uses the real calendar")
+        XCTAssertTrue(CalendarSync.calendarTitle.hasPrefix("Work Tracker ("))
+    }
+
+    /// A test build that saved the production calendar's ID (adopted before test builds
+    /// had their own) forgets it instead of rewriting the real events.
+    func testATestBuildForgetsACachedProductionCalendar() {
+        let own = "Work Tracker (com.worktracker.app.demo)"
+        XCTAssertEqual(CalendarSync.decide(savedTitle: "Work Tracker", isInstalledApp: false, ownTitle: own), .forget)
+        XCTAssertEqual(CalendarSync.decide(savedTitle: own, isInstalledApp: false, ownTitle: own), .use)
+        XCTAssertEqual(CalendarSync.decide(savedTitle: nil, isInstalledApp: false, ownTitle: own), .none)
+        XCTAssertEqual(CalendarSync.decide(savedTitle: "Renamed by the user", isInstalledApp: true, ownTitle: "Work Tracker"), .use,
+                       "the installed app keeps its calendar")
+    }
 }
 
 @MainActor
@@ -403,6 +477,10 @@ final class MCPHandlerTests: XCTestCase {
         let result = try XCTUnwrap(initialize["result"] as? [String: Any])
         XCTAssertEqual(result["protocolVersion"] as? String, "2025-06-18")
         XCTAssertNotNil(result["instructions"])
+        let identity = try XCTUnwrap((result["_meta"] as? [String: Any])?["worktracker"] as? [String: Any])
+        XCTAssertNotNil(identity["bundle_id"] as? String)
+        XCTAssertNotNil(identity["store_path"] as? String)
+        XCTAssertEqual(identity["sync_enabled"] as? Bool, false)
         let unknownVersion = try XCTUnwrap(send(app.handler, ["jsonrpc": "2.0", "id": 2, "method": "initialize",
                                                               "params": ["protocolVersion": "1999-01-01"]]) as? [String: Any])
         XCTAssertEqual((unknownVersion["result"] as? [String: Any])?["protocolVersion"] as? String, MCPHandler.protocolVersions[0])
@@ -420,6 +498,16 @@ final class MCPHandlerTests: XCTestCase {
         XCTAssertEqual(callResult["isError"] as? Bool, false)
         let text = try XCTUnwrap((callResult["content"] as? [[String: Any]])?.first?["text"] as? String)
         XCTAssertTrue(text.contains("\"name\":\"Alpha\""), text)
+    }
+
+    func testContextIsPlainText() throws {
+        let app = try Assistant()
+        let call = try XCTUnwrap(send(app.handler, ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                    "params": ["name": "get_context", "arguments": [:]]]) as? [String: Any])
+        let result = try XCTUnwrap(call["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, false)
+        let text = try XCTUnwrap((result["content"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(text.hasPrefix("# Work Tracker: working time\n"), text)
     }
 
     func testErrors() throws {

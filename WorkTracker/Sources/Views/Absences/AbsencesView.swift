@@ -9,7 +9,8 @@ struct AbsencesView: View {
 
     @State private var selectedYear = Date().zurichYear
     @State private var lastClickedDate: Date?
-    @State private var mode = AbsenceType.vacation.rawValue
+    /// The category clicks record; kept across launches (reset if it's archived or gone).
+    @AppStorage("absencesCategory") private var mode = AbsenceType.vacation.rawValue
     @State private var showCategories = false
 
     private var activeCategories: [AbsenceCategory] { categories.filter { !$0.isArchived } }
@@ -122,8 +123,12 @@ struct AbsencesView: View {
             }
         }
         .sheet(isPresented: $showCategories) { CategoryManagerView() }
-        .onChange(of: activeCategories.map(\.id)) { _, ids in
-            if AbsenceType(rawValue: mode) == nil && !ids.contains(where: { $0.uuidString == mode }) {
+        // Also on first appearance: the kept category may have been archived or deleted
+        // (on another Mac) since.
+        .onChange(of: activeCategories.map(\.id), initial: true) { _, ids in
+            // A built-in type (but not the bare "custom" case) or an active custom category.
+            let isBuiltIn = AbsenceType(rawValue: mode).map { $0 != .custom } ?? false
+            if !isBuiltIn && !ids.contains(where: { $0.uuidString == mode }) {
                 mode = AbsenceType.vacation.rawValue
             }
         }

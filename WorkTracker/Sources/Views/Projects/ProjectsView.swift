@@ -15,14 +15,22 @@ struct ProjectsView: View {
     @State private var hoveredProject: Project?
     @State private var projectPendingDelete: Project?
     @State private var colorPickerProject: Project?
-    @State private var showArchived = false
+    @AppStorage("projectsShowArchived") private var showArchived = false
+    @AppStorage("projectsSort") private var sort = ProjectSort.name
+    /// Hours and last day per project for sorting, worked out when the sort or the data
+    /// changes rather than on every redraw (it reads every entry).
+    @State private var sortKeys: [PersistentIdentifier: ProjectSort.Key] = [:]
     @FocusState private var newProjectFieldFocused: Bool
 
     @State private var reportFrom = Calendar.zurich.zurichDate(year: Date().zurichYear, month: 1, day: 1)
     @State private var reportTo = Date().startOfDayZurich
 
-    private var activeProjects: [Project] { projects.filter { !$0.isArchived } }
-    private var archivedProjects: [Project] { projects.filter(\.isArchived) }
+    private var activeProjects: [Project] { sort.sorted(projects.filter { !$0.isArchived }, keys: sortKeys) }
+    private var archivedProjects: [Project] { sort.sorted(projects.filter(\.isArchived), keys: sortKeys) }
+
+    private func updateSortKeys() {
+        sortKeys = sort == .name ? [:] : ProjectSort.keys(projects)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -35,6 +43,9 @@ struct ProjectsView: View {
                 .frame(minWidth: 360)
         }
         .navigationTitle(tr("Projects"))
+        .onChange(of: sort, initial: true) { updateSortKeys() }
+        .onChange(of: projects.map(\.persistentModelID)) { updateSortKeys() }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in updateSortKeys() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -75,12 +86,25 @@ struct ProjectsView: View {
 
     private var projectsPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(tr("Projects"))
-                    .font(.title3.bold())
-                Text(tr("%lld projects", activeProjects.count))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(tr("Projects"))
+                        .font(.title3.bold())
+                    Text(tr("%lld projects", activeProjects.count))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker(selection: $sort) {
+                    ForEach(ProjectSort.allCases) { Text($0.title).tag($0) }
+                } label: {
+                    Label(tr("Sort By"), systemImage: "arrow.up.arrow.down")
+                }
+                .pickerStyle(.menu)
+                .labelStyle(.iconOnly)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(tr("Sort By") + ": " + sort.title)
             }
             .padding(.horizontal, 20)
             .padding(.top, 20)
@@ -420,5 +444,48 @@ private struct ProjectReport: View {
                      height: 6)
         }
         .padding(.vertical, 8)
+    }
+}
+
+/// How the project list is ordered; kept across launches.
+enum ProjectSort: String, CaseIterable, Identifiable {
+    case name, hours, recent
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .name: return tr("Name")
+        case .hours: return tr("Most Hours")
+        case .recent: return tr("Recently Worked")
+        }
+    }
+
+    struct Key: Equatable {
+        var hours: Double
+        var lastWorked: Date
+    }
+
+    /// What the hours and recent sorts compare, per project.
+    static func keys(_ projects: [Project]) -> [PersistentIdentifier: Key] {
+        Dictionary(projects.map { project in
+            (project.persistentModelID, Key(hours: project.segments.reduce(0) { $0 + $1.durationHours },
+                                             lastWorked: project.segments.map(\.date).max() ?? .distantPast))
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func sorted(_ projects: [Project], keys: [PersistentIdentifier: Key]) -> [Project] {
+        func byName(_ lhs: Project, _ rhs: Project) -> Bool {
+            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+        func value(_ project: Project) -> Double {
+            guard let key = keys[project.persistentModelID] else { return 0 }
+            return self == .hours ? key.hours : key.lastWorked.timeIntervalSinceReferenceDate
+        }
+        guard self != .name, !keys.isEmpty else { return projects.sorted(by: byName) }
+        return projects.sorted { lhs, rhs in
+            let (a, b) = (value(lhs), value(rhs))
+            return a != b ? a > b : byName(lhs, rhs)
+        }
     }
 }

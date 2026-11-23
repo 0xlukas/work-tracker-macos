@@ -30,8 +30,11 @@ struct WorkTrackerApp: App {
     @State private var callControl: CallControl
     @State private var preferences = Preferences.shared
     @State private var timer = WorkTimer.shared
+    @State private var navigation = AppNavigation()
     private let container: ModelContainer?
     private let openError: String?
+    /// The assistant tools on the app's own context, also behind File ▸ Copy for AI.
+    private let tools: AssistantTools?
 
     init() {
         let storeURL = StoreLocation.storeURL
@@ -60,12 +63,15 @@ struct WorkTrackerApp: App {
             deviceSync.start(container: container, storeURL: storeURL, backupFolder: backups.directory) {
                 backups.backUpNow()
             }
-            assistantServer.start(handler: MCPHandler(tools: AssistantTools(
-                context: container.mainContext, preferences: .shared, timer: .shared, deviceSync: deviceSync)))
+            let tools = AssistantTools(context: container.mainContext, preferences: .shared, timer: .shared,
+                                       deviceSync: deviceSync)
+            self.tools = tools
+            assistantServer.start(handler: MCPHandler(tools: tools))
             callControl.start(container: container)
         } catch {
             // Never wipe or recreate the store; offer recovery instead.
             self.container = nil
+            self.tools = nil
             self.openError = String(describing: error)
         }
     }
@@ -76,6 +82,7 @@ struct WorkTrackerApp: App {
                 if let container {
                     ContentView()
                         .modelContainer(container)
+                        .environment(navigation)
                 } else {
                     RecoveryView(error: openError ?? "")
                 }
@@ -88,6 +95,10 @@ struct WorkTrackerApp: App {
         .commands {
             // Remove the default "New Window" Cmd+N
             CommandGroup(replacing: .newItem) {}
+            AIContextCommands(tools: tools)
+            if container != nil {
+                PageCommands(navigation: navigation, preferences: preferences)
+            }
         }
 
         Settings {

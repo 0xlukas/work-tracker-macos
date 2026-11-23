@@ -198,6 +198,11 @@ final class AssistantTools {
         ToolDefinition(name: "get_overview", title: "Overview",
                        description: "Today's date and time, hours worked and balance (worked − expected) for today, this week, this month and this year, the all-time overtime balance, this year's vacation allowance, days without entries and the running timer. Start here.",
                        effect: .read),
+        ToolDefinition(name: "get_context", title: "Everything at once",
+                       description: "One self-explanatory document with everything at once: balances, this year by month, the work schedule and settings, vacation, absences this year and next, days without entries, projects, the time entries of the last days and, if calls are tracked, call counts per length and department (no callers or topics; list_calls has those). IDs are sync IDs the other tools take. Markdown by default; format json gives the same as structured data. Use it to get the full picture in one call.",
+                       properties: ["format": Param.choice("markdown (default) or json.", ["markdown", "json"]),
+                                    "entry_days": Param.number("Days of time entries to include, ending today; 31 by default, at most 400.")],
+                       effect: .read),
         ToolDefinition(name: "get_summary", title: "Summary for a period",
                        description: "Worked and expected hours, balance, working days, public holidays, absence days per category and hours per project for a date range, optionally broken down by day, week or month. Days before the tracking start expect nothing.",
                        properties: ["from": Param.day("First day."), "to": Param.day("Last day (inclusive); defaults to 'from'."),
@@ -379,6 +384,7 @@ final class AssistantTools {
     func call(_ name: String, _ arguments: ToolArguments) throws -> Any {
         switch name {
         case "get_overview": return try overview()
+        case "get_context": return try contextDocument(arguments)
         case "get_summary": return try summary(arguments)
         case "list_entries": return try listEntries(arguments)
         case "list_projects": return try listProjects(arguments)
@@ -448,6 +454,16 @@ final class AssistantTools {
             result["sync"] = sync
         }
         return result
+    }
+
+    /// Markdown as a string (the assistant reads it as is), or the structured data.
+    private func contextDocument(_ arguments: ToolArguments) throws -> Any {
+        let format = try arguments.optionalString("format")?.lowercased() ?? "markdown"
+        guard ["markdown", "json"].contains(format) else { throw ToolError("'format' must be markdown or json.") }
+        let days = try arguments.number("entry_days") ?? Double(ContextExport.defaultEntryDays)
+        guard days == days.rounded(), (1...400).contains(days) else { throw ToolError("'entry_days' must be a whole number from 1 to 400.") }
+        let data = try ContextExport.data(self, entryDays: Int(days))
+        return format == "json" ? data : ContextExport.markdown(data)
     }
 
     private func summary(_ arguments: ToolArguments) throws -> [String: Any] {
@@ -1428,7 +1444,7 @@ final class AssistantTools {
     }
 }
 
-private extension Date {
+extension Date {
     var startOfMonthZurich: Date {
         Calendar.zurich.date(from: Calendar.zurich.dateComponents([.year, .month], from: self))!
     }

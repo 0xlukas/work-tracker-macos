@@ -15,6 +15,9 @@ let package = Package(
                 .process("Resources")
             ]
         ),
-        .testTarget(name: "WorkTrackerTests", dependencies: ["WorkTracker"])
+        // `worktracker`, the command-line tool in WorkTracker.app/Contents/Helpers. It asks the
+        // running app through its assistant server and never opens the database.
+        .executableTarget(name: "WorkTrackerCLI", path: "WorkTracker/CLI"),
+        .testTarget(name: "WorkTrackerTests", dependencies: ["WorkTracker", "WorkTrackerCLI"])
     ]
 )

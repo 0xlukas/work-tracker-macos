@@ -73,7 +73,7 @@ struct OverviewView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(tr("Right Now"))
                         .font(.headline)
-                    HStack(spacing: 12) {
+                    EvenGrid(minItemWidth: 170, spacing: 12) {
                         snapshotCard(tr("Today"), numbers.today)
                         snapshotCard(tr("This Week"), numbers.week)
                         snapshotCard(tr("This Month"), numbers.month)
@@ -112,7 +112,7 @@ struct OverviewView: View {
                 .cardSurface(tint: .accentColor, radius: Surface.rowRadius)
 
                 // Primary: Balance to date
-                HStack(spacing: 12) {
+                EvenGrid(minItemWidth: 170, spacing: 12) {
                     statCard(
                         icon: "target",
                         iconColor: .accentColor,
@@ -185,6 +185,7 @@ struct OverviewView: View {
                     MonthlyBreakdownView(months: numbers.months)
                 }
             }
+            .pageContentWidth()
             .padding(24)
         }
         .navigationTitle(tr("Overview"))
@@ -196,6 +197,10 @@ struct OverviewView: View {
             .visibilityPriority(.high)
 
             ToolbarSpacer(.fixed)
+
+            ToolbarItem {
+                CopyForAIButton()
+            }
 
             ToolbarItem(placement: .primaryAction) {
                 Menu {
@@ -236,7 +241,7 @@ struct OverviewView: View {
                 .foregroundStyle(detail != nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.clear))
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .cardSurface()
     }
 
@@ -259,7 +264,7 @@ struct OverviewView: View {
                 .foregroundStyle(color.opacity(0.7))
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .cardSurface(tint: color)
     }
 
@@ -281,7 +286,7 @@ struct OverviewView: View {
             .foregroundStyle(balanceColor)
         }
         .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .cardSurface()
         .accessibilityElement(children: .combine)
     }

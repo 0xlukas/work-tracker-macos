@@ -15,7 +15,8 @@ final class MCPHandler {
         another. Expected hours come from the work schedule, Zurich public holidays and \
         absences; balance = worked − expected, so a positive balance is overtime. Hours are \
         decimal (7.5 = 7h 30m). Call get_overview first for today's date, balances and the \
-        timer. The user may also log calls (who called, topic, department, a length block and \
+        timer, or get_context for everything at once (balances, schedule, vacation, absences, \
+        projects, recent entries) as one document. The user may also log calls (who called, topic, department, a length block and \
         who solved the issue); they don't count as working time. Changes save immediately and sync to the user's other Macs, and they can't be \
         undone in the app, so check with the user before deleting or replacing data.
         """
@@ -57,6 +58,9 @@ final class MCPHandler {
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
                 ],
                 "instructions": Self.instructions,
+                // Which instance this is, so scripts can check they talk to the build and
+                // store they mean (scripts/seed-demo.py writes only to the demo's own).
+                "_meta": ["worktracker": identity] as [String: Any],
             ])
         case "ping":
             return success(id: id, [:])
@@ -79,6 +83,8 @@ final class MCPHandler {
         }
         do {
             let value = try tools.call(name, arguments)
+            // Documents (get_context's Markdown) go to the assistant as they are.
+            if let text = value as? String { return result(text, isError: false) }
             guard JSONSerialization.isValidJSONObject(value),
                   let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]),
                   let text = String(data: data, encoding: .utf8) else {
@@ -90,6 +96,13 @@ final class MCPHandler {
         } catch {
             return result(error.localizedDescription, isError: true)
         }
+    }
+
+    /// Bundle ID, the database the app opened and whether it syncs with other Macs.
+    var identity: [String: Any] {
+        ["bundle_id": Bundle.main.bundleIdentifier ?? "",
+         "store_path": tools.context.container.configurations.first?.url.path ?? "",
+         "sync_enabled": tools.deviceSync?.isEnabled ?? false]
     }
 
     private func success(id: Any, _ result: [String: Any]) -> [String: Any] {

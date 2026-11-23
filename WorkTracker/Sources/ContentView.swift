@@ -26,7 +26,7 @@ struct ContentView: View {
     @Environment(\.undoManager) private var undoManager
     @Environment(Preferences.self) private var preferences
     @Environment(DeviceSync.self) private var deviceSync
-    @State private var selection: NavigationItem? = .dailyEntry
+    @Environment(AppNavigation.self) private var navigation
     @State private var showDailyQuote = false
     @State private var showSyncQuestion = false
 
@@ -40,7 +40,7 @@ struct ContentView: View {
             NavigationSplitView {
                 // The system sidebar extends to the window edge and takes on the
                 // macOS 27 glass treatment on its own; keep it a plain List of Labels.
-                List(sidebarItems, selection: $selection) { item in
+                List(sidebarItems, selection: Binding(get: { navigation.page }, set: { if let page = $0 { navigation.page = page } })) { item in
                     if item == .dailyEntry {
                         // Count of past working days with nothing logged, like an unread count.
                         MissingEntriesReader(trackingStart: preferences.trackingStartDate) { missing in
@@ -48,6 +48,9 @@ struct ContentView: View {
                                 .badge(missing.count)
                         }
                         .tag(item)
+                    } else if item == .calls {
+                        CallsSidebarLabel()
+                            .tag(item)
                     } else {
                         Label(tr(item.rawValue), systemImage: item.icon)
                             .tag(item)
@@ -56,20 +59,22 @@ struct ContentView: View {
                 .listStyle(.sidebar)
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
             } detail: {
-                switch selection {
-                case .dailyEntry:
-                    DailyEntryView()
-                case .projects:
-                    ProjectsView()
-                case .absences:
-                    AbsencesView()
-                case .overview:
-                    OverviewView()
-                case .calls:
-                    CallsView()
-                case nil:
-                    ContentUnavailableView(tr("Select an item from the sidebar"), systemImage: "sidebar.left")
+                Group {
+                    switch navigation.page {
+                    case .dailyEntry:
+                        DailyEntryView()
+                    case .projects:
+                        ProjectsView()
+                    case .absences:
+                        AbsencesView()
+                    case .overview:
+                        OverviewView()
+                    case .calls:
+                        CallsView()
+                    }
                 }
+                // Measures the detail column only, not the sidebar beside it.
+                .pageMetrics()
             }
             .frame(minWidth: 860, minHeight: 620)
             // Not `.disabled`: disabling every control while macOS restores a tiled window
@@ -90,6 +95,8 @@ struct ContentView: View {
         .onAppear {
             // Edit ▸ Undo (⌘Z) covers every change made through the shared context.
             modelContext.undoManager = undoManager
+            // A page kept from last time that's hidden now.
+            if navigation.page == .calls && !preferences.callTrackingEnabled { navigation.page = .dailyEntry }
             if preferences.shouldShowDailyQuote {
                 showDailyQuote = true
             }
@@ -98,7 +105,7 @@ struct ContentView: View {
             modelContext.undoManager = manager
         }
         .onChange(of: preferences.callTrackingEnabled) { _, enabled in
-            if !enabled && selection == .calls { selection = .dailyEntry }
+            if !enabled && navigation.page == .calls { navigation.page = .dailyEntry }
         }
         // Sync waits for a decision; also shown in Settings ▸ Sync.
         .onChange(of: deviceSync.question, initial: true) { _, question in

@@ -7,21 +7,55 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1000000000000000000B002 /* worktracker in Copy Command-Line Tool */ = {isa = PBXBuildFile; fileRef = A1000000000000000000F004 /* worktracker */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		A1000000000000000000B001 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000F002 /* AppIcon.icon */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A1000000000000000000X001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A1000000000000000000R001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A1000000000000000000T002;
+			remoteInfo = WorkTrackerCLI;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A1000000000000000000P004 /* Copy Command-Line Tool */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				A1000000000000000000B002 /* worktracker in Copy Command-Line Tool */,
+			);
+			name = "Copy Command-Line Tool";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A1000000000000000000F001 /* WorkTracker.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WorkTracker.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1000000000000000000F002 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; name = AppIcon.icon; path = Resources/AppIcon.icon; sourceTree = "<group>"; };
+		A1000000000000000000F004 /* worktracker */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = worktracker; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1000000000000000000F003 /* WorkTracker.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = WorkTracker.entitlements; path = WorkTracker/WorkTracker.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		A1000000000000000000S001 /* Sources */ = {isa = PBXFileSystemSynchronizedRootGroup; name = Sources; path = WorkTracker/Sources; sourceTree = "<group>"; };
+		A1000000000000000000S002 /* CLI */ = {isa = PBXFileSystemSynchronizedRootGroup; name = CLI; path = WorkTracker/CLI; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		A1000000000000000000P002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A1000000000000000000P006 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -35,6 +69,7 @@
 			isa = PBXGroup;
 			children = (
 				A1000000000000000000S001 /* Sources */,
+				A1000000000000000000S002 /* CLI */,
 				A1000000000000000000F002 /* AppIcon.icon */,
 				A1000000000000000000F003 /* WorkTracker.entitlements */,
 				A1000000000000000000G002 /* Products */,
@@ -45,6 +80,7 @@
 			isa = PBXGroup;
 			children = (
 				A1000000000000000000F001 /* WorkTracker.app */,
+				A1000000000000000000F004 /* worktracker */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -59,10 +95,12 @@
 				A1000000000000000000P001 /* Sources */,
 				A1000000000000000000P002 /* Frameworks */,
 				A1000000000000000000P003 /* Resources */,
+				A1000000000000000000P004 /* Copy Command-Line Tool */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A1000000000000000000D001 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				A1000000000000000000S001 /* Sources */,
@@ -71,6 +109,25 @@
 			productName = WorkTracker;
 			productReference = A1000000000000000000F001 /* WorkTracker.app */;
 			productType = "com.apple.product-type.application";
+		};
+		A1000000000000000000T002 /* WorkTrackerCLI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1000000000000000000L003 /* Build configuration list for PBXNativeTarget "WorkTrackerCLI" */;
+			buildPhases = (
+				A1000000000000000000P005 /* Sources */,
+				A1000000000000000000P006 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A1000000000000000000S002 /* CLI */,
+			);
+			name = WorkTrackerCLI;
+			productName = worktracker;
+			productReference = A1000000000000000000F004 /* worktracker */;
+			productType = "com.apple.product-type.tool";
 		};
 /* End PBXNativeTarget section */
 
@@ -83,6 +140,9 @@
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					A1000000000000000000T001 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					A1000000000000000000T002 = {
 						CreatedOnToolsVersion = 27.0;
 					};
 				};
@@ -103,6 +163,7 @@
 			projectRoot = "";
 			targets = (
 				A1000000000000000000T001 /* WorkTracker */,
+				A1000000000000000000T002 /* WorkTrackerCLI */,
 			);
 		};
 /* End PBXProject section */
@@ -126,7 +187,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A1000000000000000000P005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A1000000000000000000D001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A1000000000000000000T002 /* WorkTrackerCLI */;
+			targetProxy = A1000000000000000000X001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A1000000000000000000C001 /* Debug */ = {
@@ -231,6 +307,38 @@
 			};
 			name = Release;
 		};
+		A1000000000000000000C005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MARKETING_VERSION = 1.7;
+				PRODUCT_MODULE_NAME = WorkTrackerCLI;
+				PRODUCT_NAME = worktracker;
+				SKIP_INSTALL = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		A1000000000000000000C006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MARKETING_VERSION = 1.7;
+				PRODUCT_MODULE_NAME = WorkTrackerCLI;
+				PRODUCT_NAME = worktracker;
+				SKIP_INSTALL = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -248,6 +356,15 @@
 			buildConfigurations = (
 				A1000000000000000000C003 /* Debug */,
 				A1000000000000000000C004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A1000000000000000000L003 /* Build configuration list for PBXNativeTarget "WorkTrackerCLI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A1000000000000000000C005 /* Debug */,
+				A1000000000000000000C006 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

@@ -9,7 +9,9 @@ import SwiftData
 @MainActor
 @Observable
 final class CalendarSync {
-    static let calendarTitle = "Work Tracker"
+    /// "Work Tracker" for the installed app; test builds use their own calendar
+    /// ("Work Tracker (com.worktracker.app.demo)"), so they never adopt and rewrite the real one.
+    static var calendarTitle: String { "Work Tracker" + AppIdentity.folderSuffix }
 
     var lastSync: Date?
     var errorMessage: String?
@@ -107,11 +109,33 @@ final class CalendarSync {
         }
     }
 
+    enum SavedCalendar: Equatable {
+        case use
+        /// Saved by mistake (a test build that adopted the real calendar before test builds
+        /// had their own): forget it and find this build's own calendar instead.
+        case forget
+        /// No saved calendar, or it no longer exists.
+        case none
+    }
+
+    /// Whether the saved calendar may be used. The installed app keeps it even if the user
+    /// renamed it; any other build only uses a calendar with its own title, so it never
+    /// writes into the real "Work Tracker" calendar.
+    nonisolated static func decide(savedTitle: String?, isInstalledApp: Bool, ownTitle: String) -> SavedCalendar {
+        guard let savedTitle else { return .none }
+        return isInstalledApp || savedTitle == ownTitle ? .use : .forget
+    }
+
     /// The saved calendar, else one with the app's title in the preferred account (after
     /// a reinstall), else a new one.
     private func absenceCalendar() throws -> EKCalendar {
-        if let id = preferences.absenceCalendarID, let calendar = store.calendar(withIdentifier: id) {
-            return calendar
+        if let id = preferences.absenceCalendarID {
+            let saved = store.calendar(withIdentifier: id)
+            switch Self.decide(savedTitle: saved?.title, isInstalledApp: AppIdentity.isInstalledApp, ownTitle: Self.calendarTitle) {
+            case .use: if let saved { return saved }
+            case .forget: preferences.absenceCalendarID = nil
+            case .none: break
+            }
         }
         let source = try preferredSource()
         let calendar: EKCalendar

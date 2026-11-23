@@ -1931,6 +1931,26 @@
         }
       }
     },
+    "Copy balances, schedule, vacation, absences, projects and recent entries as one document for an AI chat (⇧⌘C)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saldi, Arbeitszeiten, Ferien, Absenzen, Projekte und die letzten Einträge als ein Dokument für einen KI-Chat kopieren (⇧⌘C)"
+          }
+        }
+      }
+    },
+    "Copy for AI": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für KI kopieren"
+          }
+        }
+      }
+    },
     "Copy for AI Chat": {
       "localizations": {
         "de": {
@@ -3461,6 +3481,16 @@
         }
       }
     },
+    "Most Hours": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meiste Stunden"
+          }
+        }
+      }
+    },
     "Most calls between %@ and %@": {
       "localizations": {
         "de": {
@@ -4141,6 +4171,16 @@
         }
       }
     },
+    "Recently Worked": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zuletzt bearbeitet"
+          }
+        }
+      }
+    },
     "Recurring Questions": {
       "localizations": {
         "de": {
@@ -4511,6 +4551,36 @@
         }
       }
     },
+    "Save for AI": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für KI sichern"
+          }
+        }
+      }
+    },
+    "Save for AI as JSON…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für KI als JSON sichern …"
+          }
+        }
+      }
+    },
+    "Save for AI…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für KI sichern …"
+          }
+        }
+      }
+    },
     "Saved %@ on %@.": {
       "localizations": {
         "de": {
@@ -4757,6 +4827,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Vom Anrufer gelöst"
+          }
+        }
+      }
+    },
+    "Sort By": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sortieren nach"
           }
         }
       }
