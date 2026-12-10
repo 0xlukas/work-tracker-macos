@@ -27,11 +27,11 @@ struct CSVExporter {
     }
 
     private func isoDate(_ date: Date) -> String {
-        date.formatted(Date.ISO8601FormatStyle(timeZone: .zurich).year().month().day())
+        date.formatted(Date.zurichISODateStyle)
     }
 
-    private func weekday(_ date: Date) -> String {
-        date.formatted(.app.weekday(.abbreviated))
+    private func weekdayStyle() -> Date.FormatStyle {
+        Date.FormatStyle.app.weekday(.abbreviated)
     }
 
     static func absenceLabel(for day: DaySummary) -> String {
@@ -48,6 +48,7 @@ struct CSVExporter {
 
     /// One row per day with expected/worked/balance hours, plus a total row.
     func dailyReport(days: [DaySummary], hours: [Date: Double]) -> String {
+        let weekday = weekdayStyle()
         var rows = [line([tr("Date"), tr("Weekday"), tr("Expected hours"), tr("Worked hours"),
                           tr("Balance hours"), tr("Absence"), tr("Holiday")])]
         var expected = 0.0, worked = 0.0
@@ -55,7 +56,7 @@ struct CSVExporter {
             let dayWorked = hours[day.date] ?? 0
             expected += day.expectedHours
             worked += dayWorked
-            rows.append(line([isoDate(day.date), weekday(day.date), number(day.expectedHours), number(dayWorked),
+            rows.append(line([isoDate(day.date), day.date.formatted(weekday), number(day.expectedHours), number(dayWorked),
                               number(dayWorked - day.expectedHours), Self.absenceLabel(for: day), Self.holidayLabel(for: day)]))
         }
         rows.append(line([tr("Total"), "", number(expected), number(worked), number(worked - expected), "", ""]))
@@ -64,11 +65,12 @@ struct CSVExporter {
 
     /// One row per time entry, in chronological order.
     func entries(_ segments: [WorkSegment]) -> String {
+        let weekday = weekdayStyle()
         var rows = [line([tr("Date"), tr("Weekday"), tr("Start"), tr("End"), tr("Hours"), tr("Project"), tr("Note")])]
         var total = 0.0
         for segment in segments.sorted(by: { $0.startTime < $1.startTime }) {
             total += segment.durationHours
-            rows.append(line([isoDate(segment.date), weekday(segment.date),
+            rows.append(line([isoDate(segment.date), segment.date.formatted(weekday),
                               TimeField.format(segment.startTime, on: segment.date),
                               TimeField.format(segment.endTime, on: segment.date),
                               number(segment.durationHours), segment.project?.name ?? "", segment.note]))
@@ -79,10 +81,11 @@ struct CSVExporter {
 
     /// One row per call, in chronological order.
     func calls(_ calls: [PhoneCall]) -> String {
+        let weekday = weekdayStyle()
         var rows = [line([tr("Date"), tr("Weekday"), tr("Time"), tr("Caller"), tr("Topic"), tr("Department"),
                           tr("Length"), tr("Estimated minutes"), tr("Solved by"), tr("Note")])]
         for call in calls.sorted(by: { $0.date < $1.date }) {
-            rows.append(line([isoDate(call.date), weekday(call.date), TimeField.format(call.date), call.caller, call.topic,
+            rows.append(line([isoDate(call.date), call.date.formatted(weekday), TimeField.format(call.date), call.caller, call.topic,
                               call.department, call.length.detail, number(call.length.estimatedMinutes),
                               CallExport.solver(call), call.note]))
         }

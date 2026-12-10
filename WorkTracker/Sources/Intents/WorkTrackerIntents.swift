@@ -6,19 +6,55 @@ import SwiftData
 /// system launches the app to run an intent when it isn't running.
 @MainActor
 enum IntentStore {
+    private struct ShortcutFingerprint: Equatable {
+        let projects: [String]
+        let callers: [String]
+        let topics: [String]
+    }
+
     static var container: ModelContainer? {
         didSet { observeSaves() }
     }
     private static var saveObserver: (any NSObjectProtocol)?
+    private static var updateTask: Task<Void, Never>?
+    private static var lastFingerprint: ShortcutFingerprint?
 
     /// Siri learns project and caller names from `suggestedEntities()`; refresh them
-    /// whenever the data changes so new and renamed ones work in phrases.
+    /// after launch and when active project/caller/topic names actually change.
     private static func observeSaves() {
-        WorkTrackerShortcuts.updateAppShortcutParameters()
+        lastFingerprint = nil
+        scheduleRefresh(after: .seconds(2))
         guard saveObserver == nil else { return }
         saveObserver = NotificationCenter.default.addObserver(forName: ModelContext.didSave, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                scheduleRefresh(after: .seconds(5))
+            }
+        }
+    }
+
+    private static func scheduleRefresh(after delay: Duration) {
+        updateTask?.cancel()
+        guard container != nil else { return }
+        updateTask = Task {
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let fingerprint = currentFingerprint() else { return }
+            guard fingerprint != lastFingerprint else { return }
+            lastFingerprint = fingerprint
             WorkTrackerShortcuts.updateAppShortcutParameters()
         }
+    }
+
+    private static func currentFingerprint() -> ShortcutFingerprint? {
+        guard let context = container?.mainContext else { return nil }
+        let projectDescriptor = FetchDescriptor<Project>(
+            predicate: #Predicate { !$0.isArchived },
+            sortBy: [SortDescriptor(\.name)]
+        )
+        let projects = ((try? context.fetch(projectDescriptor)) ?? []).map(\.name)
+        let calls = (try? context.fetch(CallSuggestions.source)) ?? []
+        let callers = Array(CallNames.ranked(calls.map { ($0.caller, $0.date) }).prefix(200))
+        let topics = Array(CallNames.ranked(calls.map { ($0.topic, $0.date) }).prefix(200))
+        return ShortcutFingerprint(projects: projects, callers: callers, topics: topics)
     }
 
     static var context: ModelContext {
@@ -191,8 +227,14 @@ extension CallLength: AppEnum {
 /// name Siri hears that isn't known yet is simply a new one.
 @MainActor
 private enum CallIntentNames {
-    static func suggestions() throws -> CallSuggestions {
-        CallSuggestions(calls: try IntentStore.context.fetch(CallSuggestions.source))
+    static func callers() throws -> [String] {
+        let calls = try IntentStore.context.fetch(CallSuggestions.source)
+        return CallNames.ranked(calls.map { ($0.caller, $0.date) })
+    }
+
+    static func topics() throws -> [String] {
+        let calls = try IntentStore.context.fetch(CallSuggestions.source)
+        return CallNames.ranked(calls.map { ($0.topic, $0.date) })
     }
 }
 
@@ -212,13 +254,13 @@ struct CallerQuery: EntityStringQuery {
 
     @MainActor
     func entities(matching string: String) async throws -> [CallerEntity] {
-        CallNames.matches(string, in: try CallIntentNames.suggestions().callers).map(CallerEntity.init(id:))
+        CallNames.matches(string, in: try CallIntentNames.callers()).map(CallerEntity.init(id:))
     }
 
     /// Also the names Siri learns for "Log a call from …".
     @MainActor
     func suggestedEntities() async throws -> [CallerEntity] {
-        try CallIntentNames.suggestions().callers.prefix(200).map(CallerEntity.init(id:))
+        try CallIntentNames.callers().prefix(200).map(CallerEntity.init(id:))
     }
 }
 
@@ -238,12 +280,12 @@ struct CallTopicQuery: EntityStringQuery {
 
     @MainActor
     func entities(matching string: String) async throws -> [CallTopicEntity] {
-        CallNames.matches(string, in: try CallIntentNames.suggestions().topics).map(CallTopicEntity.init(id:))
+        CallNames.matches(string, in: try CallIntentNames.topics()).map(CallTopicEntity.init(id:))
     }
 
     @MainActor
     func suggestedEntities() async throws -> [CallTopicEntity] {
-        try CallIntentNames.suggestions().topics.prefix(200).map(CallTopicEntity.init(id:))
+        try CallIntentNames.topics().prefix(200).map(CallTopicEntity.init(id:))
     }
 }
 
@@ -318,10 +360,21 @@ struct LogCallIntent: AppIntent {
         }
         guard !CallNames.trimmed(caller.id).isEmpty else { throw IntentMessage(tr("Enter who called.")) }
         let context = try IntentStore.context
-        let suggestions = CallSuggestions(calls: try context.fetch(CallSuggestions.source))
+        let recent = try context.fetch(CallSuggestions.source)
+        let resolvedDepartment: String
+        if let explicit = department?.id {
+            resolvedDepartment = explicit
+        } else {
+            let callerName = CallNames.trimmed(caller.id)
+            let usual = recent
+                .first { CallNames.same($0.caller, callerName) && !$0.department.isEmpty }?
+                .department
+            resolvedDepartment = usual.flatMap { name in preferences.callDepartments.first { $0 == name } } ?? ""
+        }
         let call = CallLog.add(caller: caller.id, topic: topic.id,
-                               department: department?.id ?? suggestions.department(of: caller.id, among: preferences.callDepartments),
-                               note: note ?? "", length: length, solvedByMe: solvedByMe, at: Date(), context: context)
+                               department: resolvedDepartment,
+                               note: note ?? "", length: length, solvedByMe: solvedByMe, at: Date(),
+                               context: context, knownCalls: recent)
         try context.save()
         return .result(dialog: "\(CallLog.confirmation(call))")
     }

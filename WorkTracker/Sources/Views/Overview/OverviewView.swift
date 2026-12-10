@@ -22,36 +22,86 @@ struct OverviewNumbers {
     let window: (start: Date, end: Date)?
 
     init(calculator: WorkHoursCalculator, hours: [Date: Double], year: Int, trackingStart: Date, now: Date = Date()) {
-        let today = now.startOfDayZurich
+        let todayDate = now.startOfDayZurich
+        let trackingStart = trackingStart.startOfDayZurich
         let cal = Calendar.zurich
-        yearStart = cal.zurichDate(year: year, month: 1, day: 1)
-        yearEnd = cal.zurichDate(year: year, month: 12, day: 31)
-        let effectiveStart = max(trackingStart, yearStart)
-        let effectiveEnd = min(today, yearEnd)
-        window = effectiveStart <= effectiveEnd ? (effectiveStart, effectiveEnd) : nil
+        let startOfYear = cal.zurichDate(year: year, month: 1, day: 1)
+        let endOfYear = cal.zurichDate(year: year, month: 12, day: 31)
+        let effectiveStart = max(trackingStart, startOfYear)
+        let effectiveEnd = min(todayDate, endOfYear)
 
-        func summary(_ from: Date, _ to: Date) -> PeriodSummary {
-            from <= to ? calculator.periodSummary(from: from, to: to, hours: hours) : .empty
-        }
         // Nothing is expected before tracking started, so a new user's first week or
         // month doesn't open with a large deficit.
-        self.today = summary(max(today, trackingStart), today)
-        week = summary(max(today.startOfWeekZurich, trackingStart), today)
-        month = summary(max(cal.date(from: cal.dateComponents([.year, .month], from: today))!, trackingStart), today)
-        toDate = summary(effectiveStart, effectiveEnd)
-        fullYear = summary(effectiveStart, yearEnd)
-        calendarYear = summary(yearStart, yearEnd)
-        allTime = summary(trackingStart, today)
-        months = calculator.monthlyBreakdown(year: year, hours: hours, startDate: trackingStart, endDate: today)
+        let todayStart = max(todayDate, trackingStart)
+        let weekStart = max(todayDate.startOfWeekZurich, trackingStart)
+        let monthStart = max(cal.date(from: cal.dateComponents([.year, .month], from: todayDate))!, trackingStart)
+        let missingEnd = min(todayDate.addingDays(-1), endOfYear)
+
+        var todayAcc = WorkHoursCalculator.PeriodAccumulator()
+        var weekAcc = WorkHoursCalculator.PeriodAccumulator()
+        var monthAcc = WorkHoursCalculator.PeriodAccumulator()
+        var toDateAcc = WorkHoursCalculator.PeriodAccumulator()
+        var fullYearAcc = WorkHoursCalculator.PeriodAccumulator()
+        var calendarYearAcc = WorkHoursCalculator.PeriodAccumulator()
+        var allTimeAcc = WorkHoursCalculator.PeriodAccumulator()
+        var monthExpected = Array(repeating: 0.0, count: 12)
+        var monthActual = Array(repeating: 0.0, count: 12)
+        var missingCount = 0
+
+        let ranges: [(Date, Date)]
+        if trackingStart <= todayDate {
+            // Merge into a single pass when the tracking window overlaps or touches the selected year.
+            if trackingStart <= endOfYear && startOfYear <= todayDate {
+                ranges = [(min(trackingStart, startOfYear), max(todayDate, endOfYear))]
+            } else {
+                ranges = [(startOfYear, endOfYear), (trackingStart, todayDate)]
+            }
+        } else {
+            ranges = [(startOfYear, endOfYear)]
+        }
+
+        for (from, to) in ranges {
+            calculator.walkDays(from: from, through: to) { result, dayYear, dayMonth, _ in
+                let day = result.date
+                let worked = hours[day] ?? 0
+                if day >= todayStart && day <= todayDate { todayAcc.add(result, worked: worked) }
+                if day >= weekStart && day <= todayDate { weekAcc.add(result, worked: worked) }
+                if day >= monthStart && day <= todayDate { monthAcc.add(result, worked: worked) }
+                if day >= effectiveStart && day <= effectiveEnd {
+                    toDateAcc.add(result, worked: worked)
+                    if dayYear == year {
+                        monthExpected[dayMonth - 1] += result.expectedHours
+                        monthActual[dayMonth - 1] += worked
+                    }
+                }
+                if day >= effectiveStart && day <= endOfYear { fullYearAcc.add(result, worked: worked) }
+                if day >= startOfYear && day <= endOfYear { calendarYearAcc.add(result, worked: worked) }
+                if day >= trackingStart && day <= todayDate { allTimeAcc.add(result, worked: worked) }
+                if day >= effectiveStart && day <= missingEnd, calculator.isMissingEntries(result, hours: worked) {
+                    missingCount += 1
+                }
+            }
+        }
+
+        yearStart = startOfYear
+        yearEnd = endOfYear
+        window = effectiveStart <= effectiveEnd ? (effectiveStart, effectiveEnd) : nil
+        self.today = todayAcc.build()
+        week = weekAcc.build()
+        month = monthAcc.build()
+        toDate = toDateAcc.build()
+        fullYear = fullYearAcc.build()
+        calendarYear = calendarYearAcc.build()
+        allTime = allTimeAcc.build()
+        months = (1...12).map { MonthSummary(year: year, month: $0, expectedHours: monthExpected[$0 - 1], actualHours: monthActual[$0 - 1]) }
         budget = calculator.vacationBudget(year: year)
-        missingEntryDays = calculator.missingEntryDays(from: effectiveStart, to: min(today.addingDays(-1), yearEnd),
-                                                       hours: hours).count
+        missingEntryDays = missingCount
     }
 }
 
 struct OverviewView: View {
     @Environment(Preferences.self) private var preferences
-    @Query(sort: \WorkSegment.startTime) private var allSegments: [WorkSegment]
+    @Query private var allSegments: [WorkSegment]
     @Query(sort: \VacationDay.date) private var allAbsences: [VacationDay]
 
     @State private var selectedYear = Date().zurichYear
@@ -191,8 +241,8 @@ struct OverviewView: View {
         .navigationTitle(tr("Overview"))
         .toolbar {
             ToolbarItem {
-                YearPicker(selection: $selectedYear,
-                           dataYears: allSegments.map(\.date.zurichYear) + allAbsences.map(\.date.zurichYear))
+                let bounds = dataYearBounds
+                YearPicker(selection: $selectedYear, minDataYear: bounds.min, maxDataYear: bounds.max)
             }
             .visibilityPriority(.high)
 
@@ -289,6 +339,18 @@ struct OverviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .cardSurface()
         .accessibilityElement(children: .combine)
+    }
+
+    /// Min and max data years using only 2 `.zurichYear` calls instead of O(N).
+    private var dataYearBounds: (min: Int?, max: Int?) {
+        var earliest: Date? = allAbsences.first?.date
+        var latest: Date? = allAbsences.last?.date
+        for segment in allSegments {
+            let d = segment.date
+            if earliest == nil || d < earliest! { earliest = d }
+            if latest == nil || d > latest! { latest = d }
+        }
+        return (earliest?.zurichYear, latest?.zurichYear)
     }
 
     // MARK: - CSV export

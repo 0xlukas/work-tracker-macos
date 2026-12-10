@@ -82,13 +82,24 @@ enum CallStats {
     /// the latest spelling.
     static func recurring(_ calls: [PhoneCall], minimum: Int = 2, limit: Int = 5) -> [Recurring] {
         var pairs: [String: Recurring] = [:]
-        for call in calls.sorted(by: { $0.date > $1.date }) where !call.topic.isEmpty {
+        for call in calls where !call.topic.isEmpty {
             let key = CallNames.key(call.caller) + "\u{1F}" + CallNames.key(call.topic)
-            if pairs[key] == nil {
-                pairs[key] = Recurring(caller: call.caller, topic: call.topic, calls: 0, estimatedMinutes: 0, last: call.date)
+            if var existing = pairs[key] {
+                if call.date > existing.last {
+                    existing = Recurring(caller: call.caller, topic: call.topic,
+                                         calls: existing.calls + 1,
+                                         estimatedMinutes: existing.estimatedMinutes + call.length.estimatedMinutes,
+                                         last: call.date)
+                } else {
+                    existing.calls += 1
+                    existing.estimatedMinutes += call.length.estimatedMinutes
+                }
+                pairs[key] = existing
+            } else {
+                pairs[key] = Recurring(caller: call.caller, topic: call.topic,
+                                       calls: 1, estimatedMinutes: call.length.estimatedMinutes,
+                                       last: call.date)
             }
-            pairs[key]!.calls += 1
-            pairs[key]!.estimatedMinutes += call.length.estimatedMinutes
         }
         return pairs.values
             .filter { $0.calls >= minimum }

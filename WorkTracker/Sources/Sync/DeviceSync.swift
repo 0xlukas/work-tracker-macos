@@ -126,11 +126,20 @@ final class DeviceSync {
 
     let folder: URL
     @ObservationIgnored private let ledgerURL: URL
-    @ObservationIgnored private let device: DeviceSnapshot.Device
+    @ObservationIgnored private var resolvedDevice: DeviceSnapshot.Device?
+    @ObservationIgnored private var ledgerLoaded = false
+    @ObservationIgnored private var ledgerLoadTask: Task<Void, Never>?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let preferences: Preferences
     @ObservationIgnored private let timer: WorkTimer
     @ObservationIgnored private let now: () -> Date
+
+    private var device: DeviceSnapshot.Device {
+        if let resolvedDevice { return resolvedDevice }
+        let resolved = SyncDevice.current(defaults: defaults)
+        resolvedDevice = resolved
+        return resolved
+    }
     @ObservationIgnored private var container: ModelContainer?
     /// The database file, to notice when it's swapped for another one.
     @ObservationIgnored private var storeURL: URL?
@@ -145,7 +154,8 @@ final class DeviceSync {
     @ObservationIgnored private var state: SyncState?
     /// Which database file the ledger was last in step with (path and file number).
     @ObservationIgnored private var ledgerStore: String?
-    @ObservationIgnored private var savedLedger: Ledger?
+    @ObservationIgnored private var savedLedgerKey: LedgerKey?
+    @ObservationIgnored private var localDirty = false
     @ObservationIgnored private var publishedState: SyncState?
     @ObservationIgnored private var ownFileExists = false
     @ObservationIgnored private var cache: [URL: SyncFolder.RemoteFile] = [:]
@@ -182,9 +192,17 @@ final class DeviceSync {
         set { defaults.set(newValue == .normal ? nil : newValue.rawValue, forKey: Self.modeKey) }
     }
 
+    /// Comparable summary of what's written to `ledger.json`, without sorting `records` on every check.
+    private struct LedgerKey: Equatable, Sendable {
+        var state: SyncState
+        var store: String?
+        var waiting: Bool
+        var devices: Set<String>
+    }
+
     /// The ledger file: this Mac's snapshot, the database it belongs to, and whether this
     /// Mac still waits for another Mac's data.
-    private struct Ledger: Codable, Equatable {
+    private struct Ledger: Codable, Equatable, Sendable {
         var snapshot: DeviceSnapshot
         var store: String?
         var waiting = false
@@ -209,23 +227,45 @@ final class DeviceSync {
 
     init(folder: URL = SyncFolder.defaultURL(),
          ledger: URL = StoreLocation.applicationSupport.appendingPathComponent("Sync/ledger.json"),
-         device: DeviceSnapshot.Device = SyncDevice.current(),
+         device: DeviceSnapshot.Device? = nil,
          defaults: UserDefaults = .standard, preferences: Preferences = .shared, timer: WorkTimer = .shared,
+         loadLedgerImmediately: Bool = true,
          now: @escaping () -> Date = Date.init) {
         self.folder = folder
         self.ledgerURL = ledger
-        self.device = device
+        self.resolvedDevice = device
         self.defaults = defaults
         self.preferences = preferences
         self.timer = timer
         self.now = now
         isEnabled = defaults.bool(forKey: Self.enabledKey)
-        if let data = try? Data(contentsOf: ledger), let file = try? JSONDecoder().decode(Ledger.self, from: data) {
-            state = file.snapshot.state
+        if loadLedgerImmediately {
+            loadLedgerSync()
+        } else if !isEnabled {
+            ledgerLoaded = true
+        }
+    }
+
+    private func loadLedgerSync() {
+        guard !ledgerLoaded else { return }
+        ledgerLoaded = true
+        let file: Ledger?
+        if let data = try? Data(contentsOf: ledgerURL) {
+            file = try? JSONDecoder().decode(Ledger.self, from: data)
+        } else {
+            file = nil
+        }
+        applyLoadedLedger(file)
+    }
+
+    private func applyLoadedLedger(_ file: Ledger?) {
+        if let file {
+            let loadedState = file.snapshot.state
+            state = loadedState
             ledgerStore = file.store
             isWaiting = file.waiting
             knownDevices = file.devices
-            savedLedger = file
+            savedLedgerKey = LedgerKey(state: loadedState, store: file.store, waiting: file.waiting, devices: file.devices)
         }
         if isEnabled && state == nil {
             // Without its ledger this Mac can't tell its own changes from the others'.
@@ -249,6 +289,7 @@ final class DeviceSync {
             center.addObserver(forName: ModelContext.didSave, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !self.isApplying else { return }
+                    self.localDirty = true
                     self.scheduleSync()
                 }
             },
@@ -260,7 +301,41 @@ final class DeviceSync {
             },
         ]
         observeSettings()
-        if isEnabled { activate() }
+        if isEnabled {
+            if ledgerLoaded {
+                activate()
+            } else {
+                loadLedgerAsyncAndActivate()
+            }
+        }
+    }
+
+    private func loadLedgerAsyncAndActivate() {
+        guard ledgerLoadTask == nil else { return }
+        let ledgerURL = self.ledgerURL
+        let needsDevice = resolvedDevice == nil
+        ledgerLoadTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) { () -> (Ledger?, (hardware: String?, computerName: String)?) in
+                let file: Ledger?
+                if let data = try? Data(contentsOf: ledgerURL) {
+                    file = try? JSONDecoder().decode(Ledger.self, from: data)
+                } else {
+                    file = nil
+                }
+                let info = needsDevice ? SyncDevice.machineInfo() : nil
+                return (file, info)
+            }.value
+            guard let self else { return }
+            self.ledgerLoadTask = nil
+            if let info = loaded.1, self.resolvedDevice == nil {
+                self.resolvedDevice = SyncDevice.resolve(defaults: self.defaults, hardware: info.hardware, computerName: info.computerName)
+            }
+            if !self.ledgerLoaded {
+                self.ledgerLoaded = true
+                self.applyLoadedLedger(loaded.0)
+            }
+            if self.isEnabled { self.activate() }
+        }
     }
 
     /// Use `container` without syncing automatically (tests call `sync()` themselves).
@@ -285,10 +360,12 @@ final class DeviceSync {
     /// Also runs while a question waits: it checks the situation again, and the
     /// question goes away when it no longer applies.
     func sync() async {
+        if !ledgerLoaded { loadLedgerSync() }
         guard isEnabled else { return }
         await exclusively {
             let others = try await self.readFolder()
-            if try self.cycle(others) { try await self.publish() }
+            let shouldPublish = try self.cycle(others)
+            if shouldPublish { try await self.publish() }
         }
         // The watcher couldn't be set up before access to the folder was allowed.
         if isEnabled && !observers.isEmpty { watchFolder() }
@@ -339,7 +416,7 @@ final class DeviceSync {
                 try self.checkOthersAreReadable()
                 try self.startWithThisMac(local: local)
             } else {
-                try self.save(SyncState(), waiting: true)
+                try self.saveLedgerSync(SyncState(), waiting: true)
             }
             self.enable()
             try await self.publish()
@@ -393,6 +470,9 @@ final class DeviceSync {
 
     /// Stop syncing this Mac and remove its file from the sync folder. Its data stays.
     func turnOff() {
+        ledgerLoadTask?.cancel()
+        ledgerLoadTask = nil
+        ledgerLoaded = true
         guard isEnabled || joinRequest != nil || isTurningOn else { return }
         joinRequest = nil
         isTurningOn = false
@@ -410,7 +490,8 @@ final class DeviceSync {
 
     private func forget() {
         state = nil
-        savedLedger = nil
+        savedLedgerKey = nil
+        localDirty = false
         publishedState = nil
         ledgerStore = nil
         isWaiting = false
@@ -557,7 +638,7 @@ final class DeviceSync {
         if mode == .allowDeletions {
             // The restored data is this Mac's from now on, even if what follows waits for
             // an answer: later deletions are asked about again.
-            try save(state, waiting: false)
+            try saveLedgerSync(state, waiting: false)
             mode = .normal
         }
         for other in others {
@@ -606,13 +687,14 @@ final class DeviceSync {
         return true
     }
 
-    /// A sync went through: save the ledger and forget what it was waiting for.
+    /// A sync went through: stage the ledger save and forget what it was waiting for.
     private func finish(_ state: SyncState, others: [DeviceSnapshot] = []) throws {
         knownDevices.formUnion(others.map(\.device.id))
-        try save(state, waiting: false)
+        try saveLedgerSync(state, waiting: false)
         mode = .normal
         approvals = [:]
         question = nil
+        localDirty = false
     }
 
     /// Make this Mac's database match the ledger exactly (after a backup): the synced
@@ -690,7 +772,7 @@ final class DeviceSync {
         }
         guard !values.isEmpty else { return false }
         guard let backupFolder else { return true }
-        let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
+        let stamp = now().filenameTimestamp
         let prefix = "settings-before-sync-"
         do {
             try FileManager.default.createDirectory(at: backupFolder, withIntermediateDirectories: true)
@@ -733,8 +815,9 @@ final class DeviceSync {
 
     private func exportLocal(_ context: ModelContext) throws -> [String: SyncPayload] {
         try context.save()
-        if try SyncDatabase.assignMissingIDs(in: context) { try context.save() }
-        return try SyncDatabase.export(context: context, preferences: preferences)
+        let (records, assigned) = try SyncDatabase.exportAndAssignMissingIDs(context: context, preferences: preferences)
+        if assigned { try context.save() }
+        return records
     }
 
     /// Write changes into the database. They aren't undoable: undoing them would only
@@ -784,27 +867,31 @@ final class DeviceSync {
         return "\(storeURL.standardizedFileURL.path)#\(number)"
     }
 
-    /// Save the ledger, and which database file it is in step with.
-    private func save(_ state: SyncState, waiting: Bool) throws {
+    /// Save the ledger right away, and which database file it is in step with: the next
+    /// sync compares the database with it, so it must never lag behind a sync's writes.
+    private func saveLedgerSync(_ state: SyncState, waiting: Bool) throws {
         self.state = state
         isWaiting = waiting
         let store = currentStore() ?? ledgerStore
+        let key = LedgerKey(state: state, store: store, waiting: waiting, devices: knownDevices)
+        defer { updateOtherMacs() }
+        guard key != savedLedgerKey else { return }
         let file = Ledger(snapshot: DeviceSnapshot(device: device, publishedAt: .distantPast, state: state),
                           store: store, waiting: waiting, devices: knownDevices)
-        defer { updateOtherMacs() }
-        guard file != savedLedger else { return }
         try FileManager.default.createDirectory(at: ledgerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try DeviceSnapshot.encoder().encode(file).write(to: ledgerURL, options: .atomic)
-        savedLedger = file
+        savedLedgerKey = key
         ledgerStore = store
     }
 
     /// A waiting Mac publishes nothing: it has nothing to share yet.
     private func publish() async throws {
         guard let state, !isWaiting, state != publishedState || !ownFileExists else { return }
-        let data = try DeviceSnapshot.encoder().encode(DeviceSnapshot(device: device, publishedAt: now(), state: state))
-        let url = SyncFolder.fileURL(device: device.id, in: folder)
-        try await Task.detached(priority: .utility) { try SyncFolder.write(data, to: url) }.value
+        let device = self.device, publishedAt = now(), url = SyncFolder.fileURL(device: device.id, in: folder)
+        try await Task.detached(priority: .utility) {
+            let data = try DeviceSnapshot.encoder().encode(DeviceSnapshot(device: device, publishedAt: publishedAt, state: state))
+            try SyncFolder.write(data, to: url)
+        }.value
         publishedState = state
         ownFileExists = true
     }
@@ -846,6 +933,7 @@ final class DeviceSync {
     /// Publish what changed since the last sync, before quitting. Skipped whenever a
     /// sync would ask first or the database file was swapped.
     private func flush() {
+        if isEnabled && !ledgerLoaded { loadLedgerSync() }
         guard isEnabled, !isWaiting, question == nil, mode == .normal, !isSyncing, var state,
               currentStore() == ledgerStore || ledgerStore == nil,
               let context = try? context(), let local = try? exportLocal(context) else { return }
@@ -853,7 +941,7 @@ final class DeviceSync {
         let missing = SyncMerge.pendingDeletions(local, in: state, ignoring: foreign).count { state.records[$0]?.kind != .setting }
         guard missing < Self.deletionThreshold || missing * 5 < state.liveItemCount else { return }
         guard SyncMerge.absorb(local, into: &state, device: device.id, now: now(), ignoring: foreign) > 0,
-              (try? save(state, waiting: false)) != nil else { return }
+              (try? saveLedgerSync(state, waiting: false)) != nil else { return }
         guard let data = try? DeviceSnapshot.encoder().encode(DeviceSnapshot(device: device, publishedAt: now(), state: state)) else { return }
         // Don't hold up quitting: iCloud Drive may be waiting for a permission prompt.
         // The ledger is saved, so the next launch publishes what doesn't make it now.
@@ -945,8 +1033,10 @@ final class DeviceSync {
             _ = SyncDatabase.settings(preferences)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.scheduleSync()
-                self?.observeSettings()
+                guard let self else { return }
+                self.localDirty = true
+                self.scheduleSync()
+                self.observeSettings()
             }
         }
     }

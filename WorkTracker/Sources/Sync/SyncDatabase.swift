@@ -84,6 +84,76 @@ enum SyncDatabase {
         Dictionary(uniqueKeysWithValues: Setting.allCases.map { ($0.id, .setting($0.value(in: preferences))) })
     }
 
+    /// Assign missing/duplicate sync IDs and export everything that syncs in a single fetch
+    /// pass per table, skipping sorts when all sync IDs are already present and unique.
+    static func exportAndAssignMissingIDs(context: ModelContext, preferences: Preferences) throws -> (records: [String: SyncPayload], assignedIDs: Bool) {
+        let projects = try context.fetch(FetchDescriptor<Project>())
+        let segments = try context.fetch(FetchDescriptor<WorkSegment>())
+        let absences = try context.fetch(FetchDescriptor<VacationDay>())
+        let categories = try context.fetch(FetchDescriptor<AbsenceCategory>())
+        let calls = try context.fetch(FetchDescriptor<PhoneCall>())
+
+        var needsFix = false
+        var seen = Set<UUID>()
+        seen.reserveCapacity(projects.count + segments.count + absences.count + calls.count)
+        func scan(_ id: UUID?) {
+            if let id, seen.insert(id).inserted { return }
+            needsFix = true
+        }
+        for project in projects { scan(project.syncID) }
+        if !needsFix { for segment in segments { scan(segment.syncID) } }
+        if !needsFix { for absence in absences { scan(absence.syncID) } }
+        if !needsFix { for call in calls { scan(call.syncID) } }
+
+        var changed = false
+        if needsFix {
+            seen.removeAll(keepingCapacity: true)
+            func assign(_ id: inout UUID?) {
+                if let current = id, seen.insert(current).inserted { return }
+                let fresh = UUID()
+                seen.insert(fresh)
+                id = fresh
+                changed = true
+            }
+            for project in projects.sorted(by: { $0.createdAt < $1.createdAt }) { assign(&project.syncID) }
+            for segment in segments.sorted(by: { $0.startTime < $1.startTime }) { assign(&segment.syncID) }
+            for absence in absences.sorted(by: { $0.date < $1.date }) { assign(&absence.syncID) }
+            for call in calls.sorted(by: { $0.date < $1.date }) { assign(&call.syncID) }
+        }
+
+        var records = settings(preferences)
+        records.reserveCapacity(records.count + projects.count + segments.count + absences.count + categories.count + calls.count)
+        for project in projects {
+            guard let id = project.syncID else { continue }
+            records[id.uuidString] = .project(ProjectRecord(name: project.name, createdAt: project.createdAt,
+                                                            color: project.colorRaw, isArchived: project.isArchived))
+        }
+        for segment in segments {
+            guard let id = segment.syncID else { continue }
+            records[id.uuidString] = .entry(EntryRecord(day: segment.date, start: segment.startTime, end: segment.endTime,
+                                                        project: segment.project?.syncID?.uuidString, note: segment.note))
+        }
+        for absence in absences {
+            guard let id = absence.syncID else { continue }
+            records[id.uuidString] = .absence(AbsenceRecord(day: absence.date, isHalfDay: absence.isHalfDay,
+                                                            type: absence.type?.rawValue,
+                                                            category: absence.category?.id.uuidString,
+                                                            categoryRule: absence.categoryRuleRaw))
+        }
+        for category in categories {
+            records[category.id.uuidString] = .category(CategoryRecord(name: category.name, icon: category.icon,
+                                                                       color: category.colorRaw, rule: category.ruleRaw,
+                                                                       isArchived: category.isArchived))
+        }
+        for call in calls {
+            guard let id = call.syncID else { continue }
+            records[id.uuidString] = .call(CallRecord(date: call.date, length: call.lengthRaw, caller: call.caller,
+                                                      topic: call.topic, department: call.department, note: call.note,
+                                                      solvedByMe: call.solvedByMe))
+        }
+        return (records, changed)
+    }
+
     /// Give rows without a sync ID one, and a new one to rows sharing an ID. Returns
     /// whether anything changed.
     static func assignMissingIDs(in context: ModelContext) throws -> Bool {

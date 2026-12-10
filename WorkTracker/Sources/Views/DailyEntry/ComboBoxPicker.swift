@@ -28,6 +28,7 @@ struct ComboBoxPicker: NSViewRepresentable {
         comboBox.placeholderString = tr("Type to search…")
         comboBox.font = .systemFont(ofSize: NSFont.systemFontSize)
         comboBox.controlSize = .regular
+        context.coordinator.lastProjectNames = projects.map(\.name)
         return comboBox
     }
 
@@ -35,7 +36,11 @@ struct ComboBoxPicker: NSViewRepresentable {
         context.coordinator.parent = self
         context.coordinator.updating = true
 
-        comboBox.reloadData()
+        let names = projects.map(\.name)
+        if names != context.coordinator.lastProjectNames {
+            context.coordinator.lastProjectNames = names
+            comboBox.reloadData()
+        }
 
         if let selected = selection {
             if comboBox.stringValue != selected.name {
@@ -52,6 +57,7 @@ struct ComboBoxPicker: NSViewRepresentable {
     final class Coordinator: NSObject, NSComboBoxDelegate, NSComboBoxDataSource {
         var parent: ComboBoxPicker
         var updating = false
+        var lastProjectNames: [String] = []
 
         init(_ parent: ComboBoxPicker) {
             self.parent = parent

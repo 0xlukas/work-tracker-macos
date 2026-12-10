@@ -105,7 +105,13 @@ struct TimeField: NSViewRepresentable {
 
     /// Like `format(_:)`, but midnight at the end of `day` reads `24:00`.
     nonisolated static func format(_ time: Date, on day: Date) -> String {
-        time == day.startOfDayZurich.addingDays(1) ? "24:00" : format(time)
+        let comps = Calendar.zurich.dateComponents([.hour, .minute], from: time)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        if hour == 0, minute == 0, time > day, time == day.startOfDayZurich.addingDays(1) {
+            return "24:00"
+        }
+        return String(format: "%02d:%02d", hour, minute)
     }
 
     /// Parse compact (`0930`, `930`, `9`) or separated (`9:30`) input into a `Date`

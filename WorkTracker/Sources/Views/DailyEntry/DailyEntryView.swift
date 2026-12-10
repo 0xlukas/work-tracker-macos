@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import Observation
 
 /// Which entry sheet is open.
 enum EntrySheet: Identifiable {
@@ -18,13 +19,32 @@ enum EntrySheet: Identifiable {
     }
 }
 
+/// Keeps `weekStart` separate from `selectedDate` so switching days inside the same week
+/// never invalidates `DailyEntryView.body` or recreates `DailyEntryWeek`'s `@Query`.
+@MainActor
+@Observable
+private final class DailyEntryState {
+    var selectedDate: Date {
+        didSet {
+            let start = selectedDate.startOfWeekZurich
+            if start != weekStart { weekStart = start }
+        }
+    }
+    private(set) var weekStart: Date
+
+    init(date: Date = Date().startOfDayZurich) {
+        self.selectedDate = date
+        self.weekStart = date.startOfWeekZurich
+    }
+}
+
 struct DailyEntryView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(Preferences.self) private var preferences
     @Environment(WorkTimer.self) private var timer
     @Query(sort: \VacationDay.date) private var absences: [VacationDay]
 
-    @State private var selectedDate = Date().startOfDayZurich
+    @State private var state = DailyEntryState()
     @State private var sheet: EntrySheet?
     @State private var statusMessage: String?
     @State private var showVoicePanel = false
@@ -33,7 +53,7 @@ struct DailyEntryView: View {
 
     var body: some View {
         let calculator = preferences.calculator(absences: VacationDay.lookup(absences))
-        DailyEntryWeek(selectedDate: $selectedDate, calculator: calculator, statusMessage: statusMessage,
+        DailyEntryWeek(weekStart: state.weekStart, state: state, calculator: calculator, statusMessage: statusMessage,
                        onEdit: { sheet = .edit($0) },
                        onDuplicate: { sheet = .duplicate($0, start: nextStart(on: $0.date)) },
                        onDelete: { modelContext.delete($0) })
@@ -42,9 +62,9 @@ struct DailyEntryView: View {
             .sheet(item: $sheet, onDismiss: showNextDraft) { sheet in
                 switch sheet {
                 case .new(let start):
-                    SegmentEditSheet(date: selectedDate, segment: nil, suggestedStart: start)
+                    SegmentEditSheet(date: state.selectedDate, segment: nil, suggestedStart: start)
                 case .edit(let segment):
-                    SegmentEditSheet(date: selectedDate, segment: segment)
+                    SegmentEditSheet(date: state.selectedDate, segment: segment)
                 case .duplicate(let segment, let start):
                     SegmentEditSheet(date: segment.date, segment: nil, suggestedStart: start, template: segment)
                 case .draft(let draft):
@@ -61,13 +81,13 @@ struct DailyEntryView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
-            Button { selectedDate = selectedDate.addingDays(-1) } label: {
+            Button { state.selectedDate = state.selectedDate.addingDays(-1) } label: {
                 Label(tr("Previous Day"), systemImage: "chevron.left")
             }
             .keyboardShortcut("[", modifiers: .command)
             .help(tr("Previous day (⌘[)"))
 
-            Button { selectedDate = selectedDate.addingDays(1) } label: {
+            Button { state.selectedDate = state.selectedDate.addingDays(1) } label: {
                 Label(tr("Next Day"), systemImage: "chevron.right")
             }
             .keyboardShortcut("]", modifiers: .command)
@@ -75,10 +95,7 @@ struct DailyEntryView: View {
         }
 
         ToolbarItem {
-            Button(tr("Today")) { selectedDate = Date().startOfDayZurich }
-                .disabled(selectedDate.isSameDay(as: Date()))
-                .help(tr("Jump to today (⌘T)"))
-                .keyboardShortcut("t", modifiers: .command)
+            TodayJumpButton(state: state)
         }
 
         ToolbarItem {
@@ -97,25 +114,14 @@ struct DailyEntryView: View {
         }
 
         ToolbarItem {
-            Menu {
-                if let previous = EntryActions.previousDayWithEntries(before: selectedDate, in: modelContext) {
-                    Button(tr("Copy Entries from %@", previous.formatted(.app.weekday(.abbreviated).day().month(.abbreviated)))) {
-                        copyEntries(from: previous)
-                    }
-                } else {
-                    Text(tr("No earlier entries to copy"))
-                }
-            } label: {
-                Label(tr("More"), systemImage: "ellipsis")
-            }
-            .help(tr("More actions"))
+            CopyPreviousEntriesMenu(state: state, onCopy: copyEntries(from:))
         }
 
         ToolbarSpacer(.fixed)
 
         ToolbarItem(placement: .primaryAction) {
             Button {
-                sheet = .new(start: nextStart(on: selectedDate))
+                sheet = .new(start: nextStart(on: state.selectedDate))
             } label: {
                 Label(tr("Add Entry"), systemImage: "plus")
             }
@@ -149,12 +155,12 @@ struct DailyEntryView: View {
     private func showNextDraft() {
         guard sheet == nil, !pendingDrafts.isEmpty else { return }
         let draft = pendingDrafts.removeFirst()
-        selectedDate = draft.date
+        state.selectedDate = draft.date
         sheet = .draft(draft)
     }
 
     private func copyEntries(from source: Date) {
-        let result = EntryActions.copyEntries(from: source, to: selectedDate, in: modelContext)
+        let result = EntryActions.copyEntries(from: source, to: state.selectedDate, in: modelContext)
         let day = source.formatted(.app.weekday(.abbreviated).day().month(.abbreviated))
         if result.skipped > 0 {
             statusMessage = tr("Copied %lld entries from %@; %lld skipped because they overlap.", result.copied, day, result.skipped)
@@ -164,10 +170,56 @@ struct DailyEntryView: View {
     }
 }
 
+/// Isolated toolbar button so reading `state.selectedDate` doesn't invalidate `DailyEntryView.body`.
+private struct TodayJumpButton: View {
+    let state: DailyEntryState
+
+    var body: some View {
+        Button(tr("Today")) { state.selectedDate = Date().startOfDayZurich }
+            .disabled(state.selectedDate.isSameDay(as: Date()))
+            .help(tr("Jump to today (⌘T)"))
+            .keyboardShortcut("t", modifiers: .command)
+    }
+}
+
+/// Fetches the previous day with entries off `body` via `.task` and save notifications.
+private struct CopyPreviousEntriesMenu: View {
+    @Environment(\.modelContext) private var modelContext
+    let state: DailyEntryState
+    let onCopy: (Date) -> Void
+    @State private var previousDay: Date?
+
+    var body: some View {
+        Menu {
+            if let previous = previousDay {
+                Button(tr("Copy Entries from %@", previous.formatted(.app.weekday(.abbreviated).day().month(.abbreviated)))) {
+                    onCopy(previous)
+                }
+            } else {
+                Text(tr("No earlier entries to copy"))
+            }
+        } label: {
+            Label(tr("More"), systemImage: "ellipsis")
+        }
+        .help(tr("More actions"))
+        .task(id: state.selectedDate) {
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            refresh()
+        }
+    }
+
+    private func refresh() {
+        previousDay = EntryActions.previousDayWithEntries(before: state.selectedDate, in: modelContext)
+    }
+}
+
 // MARK: - Week content (only the selected week's entries are fetched)
 
 private struct DailyEntryWeek: View {
-    @Binding var selectedDate: Date
+    let weekStart: Date
+    let state: DailyEntryState
     let calculator: WorkHoursCalculator
     let statusMessage: String?
     let onEdit: (WorkSegment) -> Void
@@ -175,26 +227,27 @@ private struct DailyEntryWeek: View {
     let onDelete: (WorkSegment) -> Void
 
     @Environment(Preferences.self) private var preferences
+    @Environment(MissingEntriesCache.self) private var missingEntries
     @Query private var weekSegments: [WorkSegment]
 
-    init(selectedDate: Binding<Date>, calculator: WorkHoursCalculator, statusMessage: String?,
+    init(weekStart: Date, state: DailyEntryState, calculator: WorkHoursCalculator, statusMessage: String?,
          onEdit: @escaping (WorkSegment) -> Void, onDuplicate: @escaping (WorkSegment) -> Void,
          onDelete: @escaping (WorkSegment) -> Void) {
-        _selectedDate = selectedDate
+        self.weekStart = weekStart
+        self.state = state
         self.calculator = calculator
         self.statusMessage = statusMessage
         self.onEdit = onEdit
         self.onDuplicate = onDuplicate
         self.onDelete = onDelete
-        let start = selectedDate.wrappedValue.startOfWeekZurich
-        let end = start.addingDays(7)
-        _weekSegments = Query(filter: #Predicate<WorkSegment> { $0.date >= start && $0.date < end },
+        let end = weekStart.addingDays(7)
+        _weekSegments = Query(filter: #Predicate<WorkSegment> { $0.date >= weekStart && $0.date < end },
                               sort: \WorkSegment.startTime)
     }
 
     var body: some View {
         let hours = WorkSegment.hoursByDay(weekSegments)
-        let day = selectedDate.startOfDayZurich
+        let day = state.selectedDate.startOfDayZurich
         let summary = calculator.classify(date: day)
         let segments = weekSegments.filter { $0.date.isSameDay(as: day) }
         let isMissing = isMissing(day, hours: hours[day] ?? 0)
@@ -217,8 +270,7 @@ private struct DailyEntryWeek: View {
 
     /// Mon–Fri always, plus Sat/Sun when scheduled or when work is logged on them.
     private func weekDays(hours: [Date: Double]) -> [Date] {
-        let monday = selectedDate.startOfWeekZurich
-        return (0..<7).map { monday.addingDays($0) }.filter { day in
+        (0..<7).map { weekStart.addingDays($0) }.filter { day in
             !day.isWeekend || (hours[day] ?? 0) > 0 || calculator.schedule.hours(on: day) > 0
         }
     }
@@ -254,7 +306,7 @@ private struct DailyEntryWeek: View {
     private func sidePanel(hours: [Date: Double], summary: DaySummary) -> some View {
         let badges = badges(for: summary)
         return VStack(alignment: .leading, spacing: 0) {
-            DatePicker("", selection: Binding(get: { selectedDate }, set: { selectedDate = $0.startOfDayZurich }),
+            DatePicker("", selection: Binding(get: { state.selectedDate }, set: { state.selectedDate = $0.startOfDayZurich }),
                        displayedComponents: .date)
                 .datePickerStyle(.graphical)
                 .labelsHidden()
@@ -278,12 +330,10 @@ private struct DailyEntryWeek: View {
                 }
                 .padding(.horizontal, 12)
 
-                MissingEntriesReader(trackingStart: preferences.trackingStartDate) { missing in
-                    if !missing.isEmpty {
-                        MissingEntriesMenu(days: missing) { selectedDate = $0 }
-                            .padding(.horizontal, 12)
-                            .padding(.top, 2)
-                    }
+                if !missingEntries.days.isEmpty {
+                    MissingEntriesMenu(days: missingEntries.days) { state.selectedDate = $0 }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 2)
                 }
             }
 
@@ -305,13 +355,13 @@ private struct DailyEntryWeek: View {
     }
 
     private func weekDayRow(_ day: Date, hours dayHours: Double) -> some View {
-        let isSelected = day.isSameDay(as: selectedDate)
+        let isSelected = day.isSameDay(as: state.selectedDate)
         let isToday = day.isSameDay(as: Date())
         let expected = calculator.classify(date: day).expectedHours
         let isMissing = isMissing(day, hours: dayHours)
 
         return Button {
-            selectedDate = day
+            state.selectedDate = day
         } label: {
             HStack(spacing: 8) {
                 Text(day, format: .app.weekday(.abbreviated))
@@ -355,7 +405,7 @@ private struct DailyEntryWeek: View {
     private func entriesPanel(segments: [WorkSegment], total: Double, summary: DaySummary, isMissing: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(selectedDate, format: .app.weekday(.wide).day().month(.wide).year())
+                Text(state.selectedDate, format: .app.weekday(.wide).day().month(.wide).year())
                     .font(.title2.bold())
 
                 HStack(spacing: 12) {

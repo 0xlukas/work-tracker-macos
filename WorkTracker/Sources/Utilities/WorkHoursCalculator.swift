@@ -90,9 +90,7 @@ struct MonthSummary: Identifiable {
     var id: String { "\(year)-\(month)" }
 
     var monthName: String {
-        let formatter = DateFormatter()
-        formatter.locale = Localization.locale
-        return formatter.standaloneMonthSymbols[month - 1].capitalized(with: Localization.locale)
+        Localization.standaloneMonthSymbols[month - 1]
     }
 }
 
@@ -129,9 +127,23 @@ struct WorkHoursCalculator {
     /// a day, a month or all-time — then sees the same per-day result.
     private mutating func computeAllowance() {
         var byYear: [Int: [(date: Date, days: Double)]] = [:]
+        var holidaysByYear: [Int: [Date: Holiday]] = [:]
         for (date, entry) in absences where entry.category.rule == .vacation {
-            let days = countedDays(on: date, entry: entry)
-            if days > 0 { byYear[date.zurichYear, default: []].append((date, days)) }
+            let day = date.startOfDayZurich
+            guard schedule.hours(on: day) > 0 else { continue }
+            let year = day.zurichYear
+            let yearHolidays = holidaysByYear[year] ?? {
+                let loaded = holidays.holidays(inYear: year)
+                holidaysByYear[year] = loaded
+                return loaded
+            }()
+            let days: Double
+            switch yearHolidays[day]?.type {
+            case .fullDay: days = 0
+            case .halfDay: days = 0.5
+            case nil: days = entry.isHalfDay ? 0.5 : 1
+            }
+            if days > 0 { byYear[year, default: []].append((day, days)) }
         }
 
         let first = min(allowance.startYear, byYear.keys.min() ?? allowance.startYear)
@@ -163,28 +175,24 @@ struct WorkHoursCalculator {
 
     // MARK: - Days
 
-    /// How many days an absence counts on `date`: 0 without scheduled work or on a
-    /// full-day holiday, 0.5 on a half-day holiday or for a half day, else 1.
-    private func countedDays(on date: Date, entry: AbsenceEntry) -> Double {
-        let day = date.startOfDayZurich
-        guard schedule.hours(on: day) > 0 else { return 0 }
-        switch holidays.holiday(on: day)?.type {
-        case .fullDay: return 0
-        case .halfDay: return 0.5
-        case nil: return entry.isHalfDay ? 0.5 : 1
-        }
-    }
-
     /// Whether an absence can be recorded on `date` (a scheduled day that isn't a full holiday).
     func isAbsenceEligible(_ date: Date) -> Bool {
-        schedule.hours(on: date) > 0 && holidays.holiday(on: date)?.type != .fullDay
+        let day = date.startOfDayZurich
+        return schedule.hours(on: day) > 0 && holidays.holiday(on: day)?.type != .fullDay
     }
 
-    func classify(date: Date) -> DaySummary {
-        let day = date.startOfDayZurich
-        let scheduled = schedule.hours(on: day)
-        let holiday = holidays.holiday(on: day)
+    /// Whether no absence-eligible day lies strictly between `after` and `before`.
+    func hasNoEligibleDays(between after: Date, and before: Date) -> Bool {
+        var cursor = after.startOfDayZurich.addingDays(1)
+        let end = before.startOfDayZurich
+        while cursor < end {
+            if isAbsenceEligible(cursor) { return false }
+            cursor = cursor.addingDays(1)
+        }
+        return true
+    }
 
+    private func classifyNormalized(day: Date, scheduled: Double, holiday: Holiday?) -> DaySummary {
         guard scheduled > 0, holiday?.type != .fullDay else {
             return DaySummary(date: day, scheduledHours: scheduled, expectedHours: 0, holiday: holiday,
                               absence: nil, absenceDays: 0, uncreditedDays: 0)
@@ -196,7 +204,7 @@ struct WorkHoursCalculator {
                               absence: nil, absenceDays: 0, uncreditedDays: 0)
         }
 
-        let days = countedDays(on: day, entry: entry)
+        let days: Double = holiday?.type == .halfDay ? 0.5 : (entry.isHalfDay ? 0.5 : 1)
         let over = entry.category.rule == .vacation ? (uncredited[day] ?? 0) : 0
         let creditedDays: Double
         switch entry.category.rule {
@@ -209,32 +217,90 @@ struct WorkHoursCalculator {
                           absence: entry, absenceDays: days, uncreditedDays: over)
     }
 
-    /// A working day with nothing logged: work was expected, no time was entered and no
-    /// full-day absence covers it. Full-day absences count as logged even when they grant
-    /// no time credit (over the allowance, or "leave expected hours unchanged").
-    func isMissingEntries(_ summary: DaySummary, hours: Double) -> Bool {
-        summary.expectedHours > 0 && hours <= 0 && !(summary.absence != nil && summary.absenceDays >= 1)
+    func classify(date: Date) -> DaySummary {
+        let day = date.startOfDayZurich
+        let scheduled = schedule.hours(on: day)
+        let holiday = holidays.holiday(on: day)
+        return classifyNormalized(day: day, scheduled: scheduled, holiday: holiday)
     }
 
-    /// Days in `from…to` (inclusive) with missing entries, most recent first.
-    func missingEntryDays(from: Date, to: Date, hours: [Date: Double]) -> [Date] {
-        guard from <= to else { return [] }
-        return from.startOfDayZurich.daysThrough(to.startOfDayZurich)
-            .filter { isMissingEntries(classify(date: $0), hours: hours[$0] ?? 0) }
-            .reversed()
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2: return (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+        default: return 30
+        }
     }
 
-    // MARK: - Periods
+    /// Chronological day-walker from `from` through `to` (inclusive). Fetches each year's
+    /// holiday table once, advances the active schedule period monotonically, and avoids
+    /// redundant `Calendar` normalization/component calls.
+    func walkDays(from: Date, through to: Date,
+                  _ visit: (DaySummary, _ year: Int, _ month: Int, _ mondayWeekday: Int) -> Void) {
+        var day = from.startOfDayZurich
+        let end = to.startOfDayZurich
+        guard day <= end else { return }
 
-    /// Totals for `from…to` (inclusive). `hours` is worked hours per Zurich day.
-    func periodSummary(from: Date, to: Date, hours: [Date: Double]) -> PeriodSummary {
-        var summary = PeriodSummary()
-        var totals: [String: CategoryTotal] = [:]
+        let cal = Calendar.zurich
+        let tz = TimeZone.zurich
+        let parts = cal.dateComponents([.year, .month, .day, .weekday], from: day)
+        var year = parts.year!
+        var month = parts.month!
+        var dayOfMonth = parts.day!
+        var mondayWeekday = (parts.weekday! + 5) % 7
+        var monthLength = Self.daysInMonth(year: year, month: month)
+        var yearHolidays = holidays.holidays(inYear: year)
 
-        for day in from.startOfDayZurich.daysThrough(to.startOfDayZurich) {
-            let result = classify(date: day)
+        let periods = schedule.periods
+        var periodIndex = periods.lastIndex { $0.effectiveFrom <= day } ?? 0
+        var nextPeriodStart: Date? = periodIndex + 1 < periods.count ? periods[periodIndex + 1].effectiveFrom : nil
+        var nextDST = tz.nextDaylightSavingTimeTransition(after: day)
+
+        while day <= end {
+            while let next = nextPeriodStart, day >= next {
+                periodIndex += 1
+                nextPeriodStart = periodIndex + 1 < periods.count ? periods[periodIndex + 1].effectiveFrom : nil
+            }
+            let periodHours = periods[periodIndex].hours
+            let scheduled = mondayWeekday < periodHours.count ? periodHours[mondayWeekday] : 0
+            let holiday = yearHolidays[day]
+            let summary = classifyNormalized(day: day, scheduled: scheduled, holiday: holiday)
+            visit(summary, year, month, mondayWeekday)
+
+            let candidate = day.addingTimeInterval(86_400)
+            if let dst = nextDST, candidate >= dst {
+                day = cal.date(byAdding: .day, value: 1, to: day)!
+                nextDST = tz.nextDaylightSavingTimeTransition(after: day)
+            } else {
+                day = candidate
+            }
+
+            mondayWeekday = mondayWeekday == 6 ? 0 : mondayWeekday + 1
+            dayOfMonth += 1
+            if dayOfMonth > monthLength {
+                dayOfMonth = 1
+                month += 1
+                if month > 12 {
+                    month = 1
+                    year += 1
+                    if day <= end {
+                        yearHolidays = holidays.holidays(inYear: year)
+                    }
+                }
+                monthLength = Self.daysInMonth(year: year, month: month)
+            }
+        }
+    }
+
+    /// Accumulator for building a `PeriodSummary` during a `walkDays` pass.
+    struct PeriodAccumulator {
+        private var summary = PeriodSummary()
+        private var totals: [String: CategoryTotal] = [:]
+
+        mutating func add(_ result: DaySummary, worked: Double) {
             summary.expectedHours += result.expectedHours
-            summary.actualHours += hours[day] ?? 0
+            summary.actualHours += worked
             if result.expectedHours > 0 { summary.workingDays += 1 }
             if result.scheduledHours > 0 {
                 if result.isFullDayHoliday { summary.holidayDays += 1 }
@@ -246,16 +312,51 @@ struct WorkHoursCalculator {
             }
         }
 
-        summary.categoryTotals = totals.values.sorted { lhs, rhs in
-            switch (lhs.category.builtIn, rhs.category.builtIn) {
-            case let (l?, r?):
-                return AbsenceType.builtIns.firstIndex(of: l)! < AbsenceType.builtIns.firstIndex(of: r)!
-            case (.some, nil): return true
-            case (nil, .some): return false
-            case (nil, nil): return lhs.category.name.localizedStandardCompare(rhs.category.name) == .orderedAscending
+        func build() -> PeriodSummary {
+            var finished = summary
+            if !totals.isEmpty {
+                finished.categoryTotals = totals.values.sorted { lhs, rhs in
+                    switch (lhs.category.builtIn, rhs.category.builtIn) {
+                    case let (l?, r?):
+                        return AbsenceType.builtIns.firstIndex(of: l)! < AbsenceType.builtIns.firstIndex(of: r)!
+                    case (.some, nil): return true
+                    case (nil, .some): return false
+                    case (nil, nil): return lhs.category.name.localizedStandardCompare(rhs.category.name) == .orderedAscending
+                    }
+                }
+            }
+            return finished
+        }
+    }
+
+    /// A working day with nothing logged: work was expected, no time was entered and no
+    /// full-day absence covers it. Full-day absences count as logged even when they grant
+    /// no time credit (over the allowance, or "leave expected hours unchanged").
+    func isMissingEntries(_ summary: DaySummary, hours: Double) -> Bool {
+        summary.expectedHours > 0 && hours <= 0 && !(summary.absence != nil && summary.absenceDays >= 1)
+    }
+
+    /// Days in `from…to` (inclusive) with missing entries, most recent first.
+    func missingEntryDays(from: Date, to: Date, hours: [Date: Double]) -> [Date] {
+        guard from <= to else { return [] }
+        var missing: [Date] = []
+        walkDays(from: from, through: to) { result, _, _, _ in
+            if isMissingEntries(result, hours: hours[result.date] ?? 0) {
+                missing.append(result.date)
             }
         }
-        return summary
+        return missing.reversed()
+    }
+
+    // MARK: - Periods
+
+    /// Totals for `from…to` (inclusive). `hours` is worked hours per Zurich day.
+    func periodSummary(from: Date, to: Date, hours: [Date: Double]) -> PeriodSummary {
+        var acc = PeriodAccumulator()
+        walkDays(from: from, through: to) { result, _, _, _ in
+            acc.add(result, worked: hours[result.date] ?? 0)
+        }
+        return acc.build()
     }
 
     /// Monthly breakdown clamped to [startDate, endDate].
@@ -263,20 +364,21 @@ struct WorkHoursCalculator {
     func monthlyBreakdown(year: Int, hours: [Date: Double],
                           startDate: Date? = nil, endDate: Date? = nil) -> [MonthSummary] {
         let cal = Calendar.zurich
-        return (1...12).map { month in
-            var monthStart = cal.zurichDate(year: year, month: month, day: 1)
-            let lastDay = cal.range(of: .day, in: .month, for: monthStart)!.upperBound - 1
-            var monthEnd = cal.zurichDate(year: year, month: month, day: lastDay)
+        var rangeStart = cal.zurichDate(year: year, month: 1, day: 1)
+        var rangeEnd = cal.zurichDate(year: year, month: 12, day: 31)
+        if let s = startDate?.startOfDayZurich { rangeStart = max(rangeStart, s) }
+        if let e = endDate?.startOfDayZurich { rangeEnd = min(rangeEnd, e) }
 
-            if let s = startDate?.startOfDayZurich { monthStart = max(monthStart, s) }
-            if let e = endDate?.startOfDayZurich { monthEnd = min(monthEnd, e) }
-
-            guard monthStart <= monthEnd else {
-                return MonthSummary(year: year, month: month, expectedHours: 0, actualHours: 0)
+        var expected = Array(repeating: 0.0, count: 12)
+        var actual = Array(repeating: 0.0, count: 12)
+        if rangeStart <= rangeEnd {
+            walkDays(from: rangeStart, through: rangeEnd) { result, _, month, _ in
+                expected[month - 1] += result.expectedHours
+                actual[month - 1] += hours[result.date] ?? 0
             }
-            let summary = periodSummary(from: monthStart, to: monthEnd, hours: hours)
-            return MonthSummary(year: year, month: month,
-                                expectedHours: summary.expectedHours, actualHours: summary.actualHours)
+        }
+        return (1...12).map { month in
+            MonthSummary(year: year, month: month, expectedHours: expected[month - 1], actualHours: actual[month - 1])
         }
     }
 

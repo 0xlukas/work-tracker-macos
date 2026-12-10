@@ -17,13 +17,20 @@ enum DatabaseBackup {
 
     static func snapshots(in directory: URL) throws -> [URL] {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
+        )
             .filter { $0.lastPathComponent.hasPrefix("backup-") && $0.pathExtension == "store" }
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
     static func modificationDate(of url: URL) -> Date? {
         try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    private static func fileSize(of url: URL) -> Int? {
+        try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
     }
 
     private static func failure(_ message: String) -> NSError {
@@ -101,6 +108,13 @@ enum DatabaseBackup {
         Data(SHA256.hash(data: try Data(contentsOf: url, options: .mappedIfSafe)))
     }
 
+    private static func hasSameContent(_ lhs: URL, _ rhs: URL) throws -> Bool {
+        if let lhsSize = fileSize(of: lhs), let rhsSize = fileSize(of: rhs), lhsSize != rhsSize {
+            return false
+        }
+        return try sha256(of: lhs) == sha256(of: rhs)
+    }
+
     /// Create a snapshot of `store` in `directory` unless one was made in the last 24 hours
     /// (`force` skips that check). If nothing changed since the latest snapshot, that
     /// snapshot is re-dated instead of adding an identical copy, so the retained 30 files
@@ -126,7 +140,7 @@ enum DatabaseBackup {
         defer { removeWithSidecars(candidate) }
         try copyDatabase(from: store, to: candidate)
 
-        if let latest = existing.first, try sha256(of: latest) == sha256(of: candidate) {
+        if let latest = existing.first, try hasSameContent(latest, candidate) {
             try fm.setAttributes([.modificationDate: now], ofItemAtPath: latest.path)
             return now
         }
@@ -139,8 +153,7 @@ enum DatabaseBackup {
     }
 
     static func snapshotName(at date: Date) -> String {
-        let stamp = ISO8601DateFormatter().string(from: date).replacingOccurrences(of: ":", with: "-")
-        return "backup-\(stamp)-\(UUID().uuidString.prefix(8)).store"
+        return "backup-\(date.filenameTimestamp)-\(UUID().uuidString.prefix(8)).store"
     }
 
     static func rotate(in directory: URL) throws {

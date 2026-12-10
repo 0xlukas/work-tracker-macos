@@ -241,15 +241,8 @@ private struct ScheduleEditor: View {
         _workload = State(initialValue: (period.workload(fullTimeWeeklyHours: fullTimeWeeklyHours) * 100).rounded())
     }
 
-    private var weekdayNames: [String] {
-        // Monday-first, in the UI language.
-        let formatter = DateFormatter()
-        formatter.locale = Localization.locale
-        let symbols = formatter.standaloneWeekdaySymbols ?? []
-        return (0..<7).map { symbols.isEmpty ? "\($0)" : symbols[($0 + 1) % 7].capitalized(with: Localization.locale) }
-    }
-
     var body: some View {
+        let weekdayNames = Localization.mondayFirstWeekdaySymbols
         NavigationStack {
             Form {
                 Section {

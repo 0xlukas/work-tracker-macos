@@ -282,7 +282,11 @@ struct HTTPRequestParser {
             guard buffer.count - bodyStart >= length else { return nil }
             (body, end) = (buffer.subdata(in: bodyStart..<bodyStart + length), bodyStart + length)
         }
-        buffer = buffer.subdata(in: end..<buffer.count)
+        if end == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+        } else {
+            buffer = buffer.subdata(in: end..<buffer.count)
+        }
         return HTTPRequest(method: String(requestLine[0]), path: String(requestLine[1]), headers: headers, body: body)
     }
 

@@ -34,4 +34,30 @@ final class WorkSegment {
         }
         return result
     }
+
+    struct ProjectStats: Equatable {
+        var count: Int = 0
+        var hours: Double = 0
+        var lastWorked: Date = .distantPast
+    }
+
+    /// Entry count, total hours and latest day per project in one pass (avoids N+1 `project.segments` faults).
+    static func statsByProject(_ segments: [WorkSegment]) -> [PersistentIdentifier: ProjectStats] {
+        var result: [PersistentIdentifier: ProjectStats] = [:]
+        for segment in segments {
+            guard let projectID = segment.project?.persistentModelID else { continue }
+            var stats = result[projectID] ?? ProjectStats()
+            stats.count += 1
+            stats.hours += segment.durationHours
+            if segment.date > stats.lastWorked { stats.lastWorked = segment.date }
+            result[projectID] = stats
+        }
+        return result
+    }
+
+    @MainActor
+    static func statsByProject(in context: ModelContext) -> [PersistentIdentifier: ProjectStats] {
+        let segments = (try? context.fetch(FetchDescriptor<WorkSegment>())) ?? []
+        return statsByProject(segments)
+    }
 }

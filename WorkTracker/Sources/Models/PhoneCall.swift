@@ -149,28 +149,69 @@ struct CallSuggestions {
     let recentCallers: [String]
     /// Every topic, the most frequent first.
     let topics: [String]
-    private let calls: [(caller: String, topic: String, department: String, at: Date)]
+    private let topicsByCallerKey: [String: [(topic: String, at: Date)]]
+    private let latestDepartmentByCallerKey: [String: String]
 
     init(calls: [PhoneCall]) {
-        let rows = calls.map { (caller: $0.caller, topic: $0.topic, department: $0.department, at: $0.date) }
-        self.calls = rows
-        callers = CallNames.ranked(rows.map { ($0.caller, $0.at) })
-        recentCallers = CallNames.recent(rows.map { ($0.caller, $0.at) }, limit: 3)
-        topics = CallNames.ranked(rows.map { ($0.topic, $0.at) })
+        var callerStats: [String: (name: String, latestName: String, count: Int, last: Date)] = [:]
+        var topicStats: [String: (name: String, count: Int, last: Date)] = [:]
+        var topicsByCaller: [String: [(topic: String, at: Date)]] = [:]
+        var deptByCaller: [String: (department: String, at: Date)] = [:]
+
+        for call in calls {
+            let at = call.date
+            if !call.caller.isEmpty {
+                let callerKey = CallNames.key(call.caller)
+                if var existing = callerStats[callerKey] {
+                    existing.count += 1
+                    if at > existing.last {
+                        existing.last = at
+                        existing.latestName = call.caller
+                    }
+                    callerStats[callerKey] = existing
+                } else {
+                    callerStats[callerKey] = (call.caller, call.caller, 1, at)
+                }
+                if !call.topic.isEmpty {
+                    topicsByCaller[callerKey, default: []].append((call.topic, at))
+                }
+                if !call.department.isEmpty {
+                    if let current = deptByCaller[callerKey] {
+                        if at > current.at { deptByCaller[callerKey] = (call.department, at) }
+                    } else {
+                        deptByCaller[callerKey] = (call.department, at)
+                    }
+                }
+            }
+            if !call.topic.isEmpty {
+                let topicKey = CallNames.key(call.topic)
+                if let existing = topicStats[topicKey] {
+                    topicStats[topicKey] = (existing.name, existing.count + 1, max(existing.last, at))
+                } else {
+                    topicStats[topicKey] = (call.topic, 1, at)
+                }
+            }
+        }
+
+        callers = callerStats.values.sorted { ($0.count, $0.last) > ($1.count, $1.last) }.map(\.name)
+        recentCallers = callerStats.values.sorted { $0.last > $1.last }.prefix(3).map(\.latestName)
+        topics = topicStats.values.sorted { ($0.count, $0.last) > ($1.count, $1.last) }.map(\.name)
+        topicsByCallerKey = topicsByCaller
+        latestDepartmentByCallerKey = deptByCaller.mapValues(\.department)
     }
 
     /// The topics this caller called about, the most frequent first.
     func topics(of caller: String) -> [String] {
         let name = CallNames.trimmed(caller)
-        guard !name.isEmpty else { return [] }
-        return CallNames.ranked(calls.filter { CallNames.same($0.caller, name) }.map { ($0.topic, $0.at) })
+        guard !name.isEmpty, let uses = topicsByCallerKey[CallNames.key(name)] else { return [] }
+        return CallNames.ranked(uses.map { ($0.topic, $0.at) })
     }
 
     /// The department of this caller's latest call that had one.
     func department(of caller: String) -> String? {
         let name = CallNames.trimmed(caller)
         guard !name.isEmpty else { return nil }
-        return calls.filter { CallNames.same($0.caller, name) && !$0.department.isEmpty }.max { $0.at < $1.at }?.department
+        return latestDepartmentByCallerKey[CallNames.key(name)]
     }
 
     /// The department to preselect for this caller: their usual one if it's still in
@@ -211,7 +252,7 @@ struct CallGroup: Identifiable, Equatable {
     var solvedShare: Double? { count > 0 ? Double(solvedByMe) / Double(count) : nil }
 
     /// Most calls first, then the most long and medium ones.
-    fileprivate var rank: [Int] { [count, count(.long), count(.medium)] }
+    fileprivate var rank: (Int, Int, Int) { (count, count(.long), count(.medium)) }
 
     fileprivate mutating func add(_ call: PhoneCall) {
         counts[call.length, default: 0] += 1
@@ -233,16 +274,29 @@ enum CallReport {
     /// Most calls first; calls without a name last. Names that differ only in case or
     /// accents form one group, shown with the most recent spelling.
     static func groups(_ calls: [PhoneCall], by name: KeyPath<PhoneCall, String>) -> [CallGroup] {
-        var groups: [String: CallGroup] = [:]
-        for call in calls.sorted(by: { $0.date > $1.date }) {
+        var buckets: [String: (name: String, latest: Date, counts: [CallLength: Int], solvedByMe: Int)] = [:]
+        for call in calls {
             let value = call[keyPath: name]
-            groups[CallNames.key(value), default: CallGroup(name: value)].add(call)
+            let key = CallNames.key(value)
+            if var bucket = buckets[key] {
+                if call.date > bucket.latest {
+                    bucket.name = value
+                    bucket.latest = call.date
+                }
+                bucket.counts[call.length, default: 0] += 1
+                if call.solvedByMe { bucket.solvedByMe += 1 }
+                buckets[key] = bucket
+            } else {
+                buckets[key] = (value, call.date, [call.length: 1], call.solvedByMe ? 1 : 0)
+            }
         }
-        return groups.values.sorted { lhs, rhs in
-            if lhs.name.isEmpty != rhs.name.isEmpty { return rhs.name.isEmpty }
-            if lhs.rank != rhs.rank { return lhs.rank.lexicographicallyPrecedes(rhs.rank, by: >) }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
+        return buckets.values
+            .map { CallGroup(name: $0.name, counts: $0.counts, solvedByMe: $0.solvedByMe) }
+            .sorted { lhs, rhs in
+                if lhs.name.isEmpty != rhs.name.isEmpty { return rhs.name.isEmpty }
+                if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
     }
 }
 
@@ -253,8 +307,8 @@ enum CallLog {
     /// Save a call. Caller and topic take the spelling they had before.
     @discardableResult
     static func add(caller: String, topic: String, department: String = "", note: String = "", length: CallLength,
-                    solvedByMe: Bool, at date: Date, context: ModelContext) -> PhoneCall {
-        let known = (try? context.fetch(CallSuggestions.source)) ?? []
+                    solvedByMe: Bool, at date: Date, context: ModelContext, knownCalls: [PhoneCall]? = nil) -> PhoneCall {
+        let known = knownCalls ?? ((try? context.fetch(CallSuggestions.source)) ?? [])
         let call = PhoneCall(date: date, length: length,
                              caller: CallNames.canonical(caller, in: known.map(\.caller)),
                              topic: CallNames.canonical(topic, in: known.map(\.topic)),

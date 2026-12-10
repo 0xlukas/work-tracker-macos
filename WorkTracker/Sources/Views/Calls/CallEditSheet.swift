@@ -20,6 +20,7 @@ struct CallEditSheet: View {
     @State private var solvedByMe: Bool
     @State private var note: String
     @State private var date: Date
+    @State private var suggestions = CallSuggestions(calls: [])
 
     init(call: PhoneCall?) {
         self.call = call
@@ -40,7 +41,6 @@ struct CallEditSheet: View {
     }
 
     var body: some View {
-        let suggestions = CallSuggestions(calls: recentCalls)
         NavigationStack {
             Form {
                 Section {
@@ -86,6 +86,15 @@ struct CallEditSheet: View {
             }
         }
         .frame(width: 460, height: 420)
+        .onAppear {
+            suggestions = CallSuggestions(calls: recentCalls)
+        }
+        .onChange(of: recentCalls.count) {
+            suggestions = CallSuggestions(calls: recentCalls)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            suggestions = CallSuggestions(calls: recentCalls)
+        }
     }
 
     /// End the edit in progress first, so typed and completed names are in the form.
@@ -108,7 +117,7 @@ struct CallEditSheet: View {
             call.date = date
         } else {
             CallLog.add(caller: caller, topic: topic, department: department, note: note, length: length,
-                        solvedByMe: solvedByMe, at: date, context: modelContext)
+                        solvedByMe: solvedByMe, at: date, context: modelContext, knownCalls: recentCalls)
         }
         dismiss()
     }

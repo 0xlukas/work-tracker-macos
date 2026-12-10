@@ -214,7 +214,7 @@ enum SyncMerge {
         // Projects and categories something still uses come back.
         var needed = pinned
         var neededCategories = Set<String>()
-        for record in state.liveRecords {
+        for record in state.records.values where !record.isDeleted {
             if case .entry(let entry) = record.payload, let project = entry.project { needed.insert(project) }
             if case .absence(let absence) = record.payload, let category = absence.category { neededCategories.insert(category) }
         }
@@ -222,11 +222,18 @@ enum SyncMerge {
             update(id) { $0.isDeleted = false }
         }
 
-        // One project per name: the oldest stays and takes over the others' entries.
-        let projects = state.liveRecords.compactMap { record -> (id: String, project: ProjectRecord)? in
-            if case .project(let project) = record.payload { return (record.id, project) }
-            return nil
+        // Collect live projects and categories in a single pass.
+        var projects: [(id: String, project: ProjectRecord)] = []
+        var categories: [(id: String, category: CategoryRecord)] = []
+        for record in state.records.values where !record.isDeleted {
+            switch record.payload {
+            case .project(let project): projects.append((record.id, project))
+            case .category(let category): categories.append((record.id, category))
+            default: break
+            }
         }
+
+        // One project per name: the oldest stays and takes over the others' entries.
         for group in Dictionary(grouping: projects, by: { normalized($0.project.name) }).values where group.count > 1 {
             let ordered = group.sorted { ($0.project.createdAt, $0.id) < ($1.project.createdAt, $1.id) }
             let survivor = ordered[0]
@@ -247,10 +254,6 @@ enum SyncMerge {
         }
 
         // One category per name, the same way (categories have no creation date).
-        let categories = state.liveRecords.compactMap { record -> (id: String, category: CategoryRecord)? in
-            if case .category(let category) = record.payload { return (record.id, category) }
-            return nil
-        }
         for group in Dictionary(grouping: categories, by: { normalized($0.category.name) }).values where group.count > 1 {
             let ordered = group.sorted { $0.id < $1.id }
             for duplicate in ordered.dropFirst() {
@@ -261,20 +264,30 @@ enum SyncMerge {
         }
 
         // Re-point entries and absences at the surviving project or category.
-        for record in state.liveRecords {
-            switch record.payload {
-            case .entry(var entry):
-                if let project = entry.project, let survivor = resolution.merged[project] {
-                    entry.project = survivor
-                    update(record.id) { $0.payload = .entry(entry) }
+        if !resolution.merged.isEmpty {
+            var repointEntries: [(id: String, entry: EntryRecord)] = []
+            var repointAbsences: [(id: String, absence: AbsenceRecord)] = []
+            for record in state.records.values where !record.isDeleted {
+                switch record.payload {
+                case .entry(var entry):
+                    if let project = entry.project, let survivor = resolution.merged[project] {
+                        entry.project = survivor
+                        repointEntries.append((record.id, entry))
+                    }
+                case .absence(var absence):
+                    if let category = absence.category, let survivor = resolution.merged[category] {
+                        absence.category = survivor
+                        repointAbsences.append((record.id, absence))
+                    }
+                default:
+                    break
                 }
-            case .absence(var absence):
-                if let category = absence.category, let survivor = resolution.merged[category] {
-                    absence.category = survivor
-                    update(record.id) { $0.payload = .absence(absence) }
-                }
-            default:
-                break
+            }
+            for item in repointEntries {
+                update(item.id) { $0.payload = .entry(item.entry) }
+            }
+            for item in repointAbsences {
+                update(item.id) { $0.payload = .absence(item.absence) }
             }
         }
 
@@ -296,7 +309,7 @@ enum SyncMerge {
         struct EntryKey: Hashable { let start: Date, end: Date, project: String? }
         var absencesByDay: [Date: [SyncRecord]] = [:]
         var entriesByTime: [EntryKey: [SyncRecord]] = [:]
-        for record in state.liveRecords {
+        for record in state.records.values where !record.isDeleted {
             switch record.payload {
             case .absence(let absence): absencesByDay[absence.day.startOfDayZurich, default: []].append(record)
             case .entry(let entry): entriesByTime[EntryKey(start: entry.start, end: entry.end, project: entry.project), default: []].append(record)
@@ -426,6 +439,14 @@ struct DeviceSnapshot: Codable, Equatable, Sendable {
         var appVersion: String
     }
 
+    /// Thrown during decoding when `format > currentFormat`, so callers can recognise
+    /// newer-version snapshots in a single JSON pass without decoding `records`.
+    struct NewerFormatError: Error {}
+
+    private enum CodingKeys: String, CodingKey {
+        case format, device, publishedAt, clock, records
+    }
+
     var format: Int = currentFormat
     var device: Device
     var publishedAt: Date
@@ -438,6 +459,17 @@ struct DeviceSnapshot: Codable, Equatable, Sendable {
         self.publishedAt = publishedAt
         self.clock = state.clock
         self.records = state.records.values.sorted { $0.id < $1.id }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let format = try container.decode(Int.self, forKey: .format)
+        guard format <= Self.currentFormat else { throw NewerFormatError() }
+        self.format = format
+        self.device = try container.decode(Device.self, forKey: .device)
+        self.publishedAt = try container.decode(Date.self, forKey: .publishedAt)
+        self.clock = try container.decode(Int64.self, forKey: .clock)
+        self.records = try container.decode([SyncRecord].self, forKey: .records)
     }
 
     var state: SyncState {

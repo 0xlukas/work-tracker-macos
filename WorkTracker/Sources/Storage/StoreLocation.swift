@@ -137,7 +137,7 @@ enum StoreLocation {
         let files = siblingSuffixes.map { directory.appendingPathComponent(fileName + $0) }
             .filter { fm.fileExists(atPath: $0.path) }
         guard !files.isEmpty else { return nil }
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let stamp = Date().filenameTimestamp
         let folder = root.appendingPathComponent("Backups/\(label)-\(stamp)-\(UUID().uuidString.prefix(4))", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         for file in files {

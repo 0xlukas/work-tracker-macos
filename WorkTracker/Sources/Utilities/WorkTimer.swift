@@ -39,6 +39,8 @@ final class WorkTimer {
 
     private(set) var startedAt: Date?
     private(set) var projectID: PersistentIdentifier?
+    /// Cached project name so SwiftUI views don't run `modelContext.fetch` inside `body`.
+    private(set) var runningProjectName: String?
     /// Refreshed while running so elapsed-time labels update.
     private(set) var now = Date()
 
@@ -46,12 +48,14 @@ final class WorkTimer {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     private static let startKey = "timerStartedAt"
     private static let projectKey = "timerProject"
+    private static let projectNameKey = "timerProjectName"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         startedAt = defaults.object(forKey: Self.startKey) as? Date
         projectID = defaults.data(forKey: Self.projectKey)
             .flatMap { try? JSONDecoder().decode(PersistentIdentifier.self, from: $0) }
+        runningProjectName = defaults.string(forKey: Self.projectNameKey)
         if startedAt != nil { startTicking() }
     }
 
@@ -65,9 +69,19 @@ final class WorkTimer {
         return try? context.fetch(descriptor).first
     }
 
+    /// Refreshes the cached project name (e.g. after launch from persisted state or project rename).
+    func refreshProjectName(in context: ModelContext) {
+        guard isRunning else { return }
+        if let name = project(in: context)?.name, name != runningProjectName {
+            runningProjectName = name
+            defaults.set(name, forKey: Self.projectNameKey)
+        }
+    }
+
     func start(project: Project, at date: Date = Date()) {
         startedAt = date.roundedToMinute
         projectID = project.persistentModelID
+        runningProjectName = project.name
         now = Date()
         persist()
         startTicking()
@@ -108,12 +122,14 @@ final class WorkTimer {
     func reassign(to project: Project) {
         guard isRunning else { return }
         projectID = project.persistentModelID
+        runningProjectName = project.name
         persist()
     }
 
     private func reset() {
         startedAt = nil
         projectID = nil
+        runningProjectName = nil
         persist()
         ticker?.cancel()
         ticker = nil
@@ -122,14 +138,21 @@ final class WorkTimer {
     private func persist() {
         defaults.set(startedAt, forKey: Self.startKey)
         defaults.set(projectID.flatMap { try? JSONEncoder().encode($0) }, forKey: Self.projectKey)
+        defaults.set(runningProjectName, forKey: Self.projectNameKey)
     }
 
     private func startTicking() {
         ticker?.cancel()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
-                self?.now = Date()
-                try? await Task.sleep(for: .seconds(15))
+                let current = Date()
+                self?.now = current
+                // Elapsed time is displayed in whole minutes, and `startedAt` is minute-aligned,
+                // so waking at each whole-minute boundary gives instant rollovers with 4× fewer ticks.
+                let secondsIntoMinute = current.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 60)
+                let normalized = secondsIntoMinute < 0 ? secondsIntoMinute + 60 : secondsIntoMinute
+                let delay = max(1, 60 - normalized + 0.05)
+                do { try await Task.sleep(for: .seconds(delay)) } catch { break }
             }
         }
     }

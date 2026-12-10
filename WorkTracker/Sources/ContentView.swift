@@ -27,6 +27,7 @@ struct ContentView: View {
     @Environment(Preferences.self) private var preferences
     @Environment(DeviceSync.self) private var deviceSync
     @Environment(AppNavigation.self) private var navigation
+    @Environment(MissingEntriesCache.self) private var missingEntries
     @State private var showDailyQuote = false
     @State private var showSyncQuestion = false
 
@@ -43,11 +44,9 @@ struct ContentView: View {
                 List(sidebarItems, selection: Binding(get: { navigation.page }, set: { if let page = $0 { navigation.page = page } })) { item in
                     if item == .dailyEntry {
                         // Count of past working days with nothing logged, like an unread count.
-                        MissingEntriesReader(trackingStart: preferences.trackingStartDate) { missing in
-                            Label(tr(item.rawValue), systemImage: item.icon)
-                                .badge(missing.count)
-                        }
-                        .tag(item)
+                        Label(tr(item.rawValue), systemImage: item.icon)
+                            .badge(missingEntries.days.count)
+                            .tag(item)
                     } else if item == .calls {
                         CallsSidebarLabel()
                             .tag(item)

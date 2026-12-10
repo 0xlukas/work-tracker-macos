@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftData
 
-struct BackupSnapshot: Identifiable, Hashable {
+struct BackupSnapshot: Identifiable, Hashable, Sendable {
     let url: URL
     let date: Date
     let size: Int64
@@ -31,7 +31,6 @@ final class BackupManager {
         // Take a snapshot before SwiftData opens or migrates an existing store.
         do { lastBackup = try DatabaseBackup.create(store: storeURL, directory: directory) }
         catch { errorMessage = error.localizedDescription }
-        refresh()
     }
 
     /// Start the hourly check. A snapshot is made at most once a day.
@@ -39,9 +38,15 @@ final class BackupManager {
         self.container = container
         guard schedule == nil else { return }
         schedule = Task { [weak self] in
+            // `init` already checked/created today's backup before opening the store;
+            // finish mirroring and loading the snapshot list off the main thread first.
+            if let self {
+                await self.mirror()
+                await self.refreshAsync()
+            }
             while !Task.isCancelled {
-                await self?.run()
                 do { try await Task.sleep(for: .seconds(3600)) } catch { break }
+                await self?.run()
             }
         }
     }
@@ -62,7 +67,7 @@ final class BackupManager {
             errorMessage = error.localizedDescription
         }
         await mirror()
-        refresh()
+        await refreshAsync()
     }
 
     /// A backup right now, on the main actor, for sync to make before it replaces or
@@ -98,14 +103,27 @@ final class BackupManager {
         }
     }
 
-    func refresh() {
+    nonisolated private static func loadSnapshots(in directory: URL) -> [BackupSnapshot] {
         let urls = (try? DatabaseBackup.snapshots(in: directory)) ?? []
-        snapshots = urls.map { url in
+        return urls.map { url in
             let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             return BackupSnapshot(url: url, date: values?.contentModificationDate ?? .distantPast,
                                   size: Int64(values?.fileSize ?? 0))
         }
         .sorted { $0.date > $1.date }
+    }
+
+    func refresh() {
+        snapshots = Self.loadSnapshots(in: directory)
+        if lastBackup == nil { lastBackup = snapshots.first?.date }
+    }
+
+    func refreshAsync() async {
+        let directory = self.directory
+        let loaded = await Task.detached(priority: .utility) {
+            Self.loadSnapshots(in: directory)
+        }.value
+        snapshots = loaded
         if lastBackup == nil { lastBackup = snapshots.first?.date }
     }
 

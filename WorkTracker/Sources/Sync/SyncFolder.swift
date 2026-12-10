@@ -126,9 +126,9 @@ enum SyncFolder {
             return .unreadable(error.localizedDescription)
         case .success(let data):
             do {
-                let header = try JSONDecoder().decode(DeviceSnapshot.Header.self, from: data)
-                guard header.format <= DeviceSnapshot.currentFormat else { return .newerFormat }
                 return .snapshot(try JSONDecoder().decode(DeviceSnapshot.self, from: data))
+            } catch is DeviceSnapshot.NewerFormatError {
+                return .newerFormat
             } catch {
                 return .unreadable(error.localizedDescription)
             }
@@ -176,7 +176,17 @@ enum SyncDevice {
     /// A random ID kept in this build's preferences. A new one is made when the
     /// preferences move to another Mac (Migration Assistant), so two Macs never share one.
     static func current(defaults: UserDefaults = .standard) -> DeviceSnapshot.Device {
-        let hardware = hardwareUUID()
+        let info = machineInfo()
+        return resolve(defaults: defaults, hardware: info.hardware, computerName: info.computerName)
+    }
+
+    /// Reads the Mac's hardware UUID (IOKit) and computer name (SCDynamicStore).
+    /// Safe to call off the main thread.
+    static func machineInfo() -> (hardware: String?, computerName: String) {
+        (hardwareUUID(), computerName)
+    }
+
+    static func resolve(defaults: UserDefaults = .standard, hardware: String?, computerName: String) -> DeviceSnapshot.Device {
         var id = defaults.string(forKey: idKey)
         if id == nil || defaults.string(forKey: hardwareKey) != hardware {
             id = UUID().uuidString

@@ -12,24 +12,22 @@ struct ProjectsView: View {
     @State private var editName = ""
     @State private var editError: String?
     @State private var deleteErrorMessage: String?
-    @State private var hoveredProject: Project?
     @State private var projectPendingDelete: Project?
     @State private var colorPickerProject: Project?
     @AppStorage("projectsShowArchived") private var showArchived = false
     @AppStorage("projectsSort") private var sort = ProjectSort.name
-    /// Hours and last day per project for sorting, worked out when the sort or the data
-    /// changes rather than on every redraw (it reads every entry).
-    @State private var sortKeys: [PersistentIdentifier: ProjectSort.Key] = [:]
+    /// Entry counts, hours and last day per project in one pass (avoids N+1 `project.segments` faults).
+    @State private var projectStats: [PersistentIdentifier: WorkSegment.ProjectStats] = [:]
     @FocusState private var newProjectFieldFocused: Bool
 
     @State private var reportFrom = Calendar.zurich.zurichDate(year: Date().zurichYear, month: 1, day: 1)
     @State private var reportTo = Date().startOfDayZurich
 
-    private var activeProjects: [Project] { sort.sorted(projects.filter { !$0.isArchived }, keys: sortKeys) }
-    private var archivedProjects: [Project] { sort.sorted(projects.filter(\.isArchived), keys: sortKeys) }
+    private var activeProjects: [Project] { sort.sorted(projects.filter { !$0.isArchived }, stats: projectStats) }
+    private var archivedProjects: [Project] { sort.sorted(projects.filter(\.isArchived), stats: projectStats) }
 
-    private func updateSortKeys() {
-        sortKeys = sort == .name ? [:] : ProjectSort.keys(projects)
+    private func updateProjectStats() {
+        projectStats = WorkSegment.statsByProject(in: modelContext)
     }
 
     var body: some View {
@@ -43,9 +41,9 @@ struct ProjectsView: View {
                 .frame(minWidth: 360)
         }
         .navigationTitle(tr("Projects"))
-        .onChange(of: sort, initial: true) { updateSortKeys() }
-        .onChange(of: projects.map(\.persistentModelID)) { updateSortKeys() }
-        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in updateSortKeys() }
+        .onAppear { updateProjectStats() }
+        .onChange(of: projects.map(\.persistentModelID)) { updateProjectStats() }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in updateProjectStats() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -227,103 +225,16 @@ struct ProjectsView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 8)
         } else {
-            let isHovered = hoveredProject === project
-            HStack(spacing: 12) {
-                Button {
-                    colorPickerProject = project
-                } label: {
-                    Circle()
-                        .fill(project.color.color.opacity(project.isArchived ? 0.08 : 0.15))
-                        .frame(width: 32, height: 32)
-                        .overlay {
-                            Text(String(project.name.prefix(1)).uppercased())
-                                .font(.subheadline.bold())
-                                .foregroundStyle(project.color.color)
-                        }
-                }
-                .buttonStyle(.plain)
-                .help(tr("Change colour"))
-                .accessibilityLabel(tr("Change colour of %@", project.name))
-                .popover(isPresented: Binding(
+            ProjectRow(
+                project: project,
+                entryCount: projectStats[project.persistentModelID]?.count ?? 0,
+                isPickingColor: Binding(
                     get: { colorPickerProject === project },
-                    set: { if !$0 { colorPickerProject = nil } }
-                )) {
-                    ColorSwatchPicker(selection: Binding(get: { project.color }, set: { project.color = $0 }))
-                        .padding(12)
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(project.name)
-                        .font(.body)
-                        .foregroundStyle(project.isArchived ? .secondary : .primary)
-                    Text(tr("%lld entries", project.segments.count))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                if isHovered {
-                    HStack(spacing: 4) {
-                        Button { startEditing(project) } label: {
-                            Image(systemName: "pencil")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                        .help(tr("Rename project"))
-                        .accessibilityLabel(tr("Rename project"))
-
-                        Button { project.isArchived.toggle() } label: {
-                            Image(systemName: project.isArchived ? "tray.and.arrow.up" : "archivebox")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                        .help(project.isArchived ? tr("Restore project") : tr("Archive project"))
-                        .accessibilityLabel(project.isArchived ? tr("Restore project") : tr("Archive project"))
-
-                        Button { requestDelete(project) } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        .buttonStyle(.borderless)
-                        .help(tr("Delete project"))
-                        .accessibilityLabel(tr("Delete project"))
-                    }
-                    .transition(.opacity)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .rowHighlight(isHovered)
-            .contentShape(Rectangle())
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    hoveredProject = hovering ? project : nil
-                }
-            }
-            .onTapGesture(count: 2) { startEditing(project) }
-            // One VoiceOver element per project; the hover buttons are unreachable for
-            // VoiceOver, so offer the same actions on the row.
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(project.isArchived ? tr("%@, archived", project.name) : project.name)
-            .accessibilityValue(tr("%lld entries", project.segments.count))
-            .accessibilityAction(named: tr("Rename")) { startEditing(project) }
-            .accessibilityAction(named: project.isArchived ? tr("Restore") : tr("Archive")) { project.isArchived.toggle() }
-            .accessibilityAction(named: tr("Delete")) { requestDelete(project) }
-            .contextMenu {
-                Button { startEditing(project) } label: { Label(tr("Rename"), systemImage: "pencil") }
-                Button { colorPickerProject = project } label: { Label(tr("Change Colour…"), systemImage: "paintpalette") }
-                Button { project.isArchived.toggle() } label: {
-                    project.isArchived
-                        ? Label(tr("Restore"), systemImage: "tray.and.arrow.up")
-                        : Label(tr("Archive"), systemImage: "archivebox")
-                }
-                Divider()
-                Button(role: .destructive) { requestDelete(project) } label: {
-                    Label(tr("Delete"), systemImage: "trash")
-                }
-            }
+                    set: { colorPickerProject = $0 ? project : nil }
+                ),
+                onStartEditing: { startEditing(project) },
+                onRequestDelete: { requestDelete(project) }
+            )
         }
     }
 
@@ -369,11 +280,124 @@ struct ProjectsView: View {
         if timer.isRunning && timer.projectID == project.persistentModelID {
             // Stopping the timer needs the project, or the tracked time is lost.
             deleteErrorMessage = tr("A timer is running for '%@'. Stop it first.", project.name)
-        } else if project.segments.isEmpty {
-            projectPendingDelete = project
         } else {
-            deleteErrorMessage = tr("'%@' has %lld time entries. Delete or reassign them first, or archive the project.",
-                                    project.name, project.segments.count)
+            let projectID = project.persistentModelID
+            let entryCount = (try? modelContext.fetchCount(FetchDescriptor<WorkSegment>(
+                predicate: #Predicate { $0.project?.persistentModelID == projectID }
+            ))) ?? 0
+            if entryCount == 0 {
+                projectPendingDelete = project
+            } else {
+                deleteErrorMessage = tr("'%@' has %lld time entries. Delete or reassign them first, or archive the project.",
+                                        project.name, entryCount)
+            }
+        }
+    }
+}
+
+/// Isolated row owning its own hover state so hovering never re-sorts projects or re-runs `ProjectReport`.
+private struct ProjectRow: View {
+    let project: Project
+    let entryCount: Int
+    @Binding var isPickingColor: Bool
+    let onStartEditing: () -> Void
+    let onRequestDelete: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                isPickingColor = true
+            } label: {
+                Circle()
+                    .fill(project.color.color.opacity(project.isArchived ? 0.08 : 0.15))
+                    .frame(width: 32, height: 32)
+                    .overlay {
+                        Text(String(project.name.prefix(1)).uppercased())
+                            .font(.subheadline.bold())
+                            .foregroundStyle(project.color.color)
+                    }
+            }
+            .buttonStyle(.plain)
+            .help(tr("Change colour"))
+            .accessibilityLabel(tr("Change colour of %@", project.name))
+            .popover(isPresented: $isPickingColor) {
+                ColorSwatchPicker(selection: Binding(get: { project.color }, set: { project.color = $0 }))
+                    .padding(12)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(project.name)
+                    .font(.body)
+                    .foregroundStyle(project.isArchived ? .secondary : .primary)
+                Text(tr("%lld entries", entryCount))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if isHovered {
+                HStack(spacing: 4) {
+                    Button { onStartEditing() } label: {
+                        Image(systemName: "pencil")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(tr("Rename project"))
+                    .accessibilityLabel(tr("Rename project"))
+
+                    Button { project.isArchived.toggle() } label: {
+                        Image(systemName: project.isArchived ? "tray.and.arrow.up" : "archivebox")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(project.isArchived ? tr("Restore project") : tr("Archive project"))
+                    .accessibilityLabel(project.isArchived ? tr("Restore project") : tr("Archive project"))
+
+                    Button { onRequestDelete() } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(tr("Delete project"))
+                    .accessibilityLabel(tr("Delete project"))
+                }
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .rowHighlight(isHovered)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+        .onTapGesture(count: 2) { onStartEditing() }
+        // One VoiceOver element per project; the hover buttons are unreachable for
+        // VoiceOver, so offer the same actions on the row.
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(project.isArchived ? tr("%@, archived", project.name) : project.name)
+        .accessibilityValue(tr("%lld entries", entryCount))
+        .accessibilityAction(named: tr("Rename")) { onStartEditing() }
+        .accessibilityAction(named: project.isArchived ? tr("Restore") : tr("Archive")) { project.isArchived.toggle() }
+        .accessibilityAction(named: tr("Delete")) { onRequestDelete() }
+        .contextMenu {
+            Button { onStartEditing() } label: { Label(tr("Rename"), systemImage: "pencil") }
+            Button { isPickingColor = true } label: { Label(tr("Change Colour…"), systemImage: "paintpalette") }
+            Button { project.isArchived.toggle() } label: {
+                project.isArchived
+                    ? Label(tr("Restore"), systemImage: "tray.and.arrow.up")
+                    : Label(tr("Archive"), systemImage: "archivebox")
+            }
+            Divider()
+            Button(role: .destructive) { onRequestDelete() } label: {
+                Label(tr("Delete"), systemImage: "trash")
+            }
         }
     }
 }
@@ -461,28 +485,17 @@ enum ProjectSort: String, CaseIterable, Identifiable {
         }
     }
 
-    struct Key: Equatable {
-        var hours: Double
-        var lastWorked: Date
-    }
-
-    /// What the hours and recent sorts compare, per project.
-    static func keys(_ projects: [Project]) -> [PersistentIdentifier: Key] {
-        Dictionary(projects.map { project in
-            (project.persistentModelID, Key(hours: project.segments.reduce(0) { $0 + $1.durationHours },
-                                             lastWorked: project.segments.map(\.date).max() ?? .distantPast))
-        }, uniquingKeysWith: { first, _ in first })
-    }
-
-    func sorted(_ projects: [Project], keys: [PersistentIdentifier: Key]) -> [Project] {
+    func sorted(_ projects: [Project], stats: [PersistentIdentifier: WorkSegment.ProjectStats]) -> [Project] {
         func byName(_ lhs: Project, _ rhs: Project) -> Bool {
             lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
         func value(_ project: Project) -> Double {
-            guard let key = keys[project.persistentModelID] else { return 0 }
-            return self == .hours ? key.hours : key.lastWorked.timeIntervalSinceReferenceDate
+            guard let item = stats[project.persistentModelID] else {
+                return self == .hours ? 0 : Date.distantPast.timeIntervalSinceReferenceDate
+            }
+            return self == .hours ? item.hours : item.lastWorked.timeIntervalSinceReferenceDate
         }
-        guard self != .name, !keys.isEmpty else { return projects.sorted(by: byName) }
+        guard self != .name, !stats.isEmpty else { return projects.sorted(by: byName) }
         return projects.sorted { lhs, rhs in
             let (a, b) = (value(lhs), value(rhs))
             return a != b ? a > b : byName(lhs, rhs)

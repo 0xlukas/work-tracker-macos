@@ -380,18 +380,47 @@ final class AssistantTools {
         definitions.first { $0.name == name }
     }
 
+    /// Shared read-only snapshot so `ContextExport.data` fetches each table and builds
+    /// `WorkHoursCalculator` once instead of seven times.
+    struct Snapshot {
+        let absences: [VacationDay]
+        let absenceLookup: [Date: AbsenceEntry]
+        let calculator: WorkHoursCalculator
+        let segments: [WorkSegment]
+        let hoursByDay: [Date: Double]
+        let projects: [Project]
+        let projectStats: [PersistentIdentifier: WorkSegment.ProjectStats]
+    }
+
+    func makeSnapshot() throws -> Snapshot {
+        let absences = try allAbsences()
+        let lookup = VacationDay.lookup(absences)
+        let calculator = preferences.calculator(absences: lookup)
+        let segments = try context.fetch(FetchDescriptor<WorkSegment>(sortBy: [SortDescriptor(\.startTime)]))
+        let hoursByDay = WorkSegment.hoursByDay(segments)
+        let projects = try context.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.name)]))
+        let projectStats = WorkSegment.statsByProject(segments)
+        return Snapshot(absences: absences, absenceLookup: lookup, calculator: calculator,
+                        segments: segments, hoursByDay: hoursByDay,
+                        projects: projects, projectStats: projectStats)
+    }
+
     /// Run a tool. Returns a JSON-encodable value (dictionaries, arrays, strings, numbers).
     func call(_ name: String, _ arguments: ToolArguments) throws -> Any {
+        try call(name, arguments, snapshot: nil)
+    }
+
+    func call(_ name: String, _ arguments: ToolArguments, snapshot: Snapshot?) throws -> Any {
         switch name {
-        case "get_overview": return try overview()
+        case "get_overview": return try overview(snapshot: snapshot)
         case "get_context": return try contextDocument(arguments)
-        case "get_summary": return try summary(arguments)
-        case "list_entries": return try listEntries(arguments)
-        case "list_projects": return try listProjects(arguments)
-        case "list_absences": return try listAbsences(arguments)
+        case "get_summary": return try summary(arguments, snapshot: snapshot)
+        case "list_entries": return try listEntries(arguments, snapshot: snapshot)
+        case "list_projects": return try listProjects(arguments, snapshot: snapshot)
+        case "list_absences": return try listAbsences(arguments, snapshot: snapshot)
         case "list_absence_categories": return try listCategories()
-        case "get_vacation": return try vacation(arguments)
-        case "list_days_without_entries": return try daysWithoutEntries(arguments)
+        case "get_vacation": return try vacation(arguments, snapshot: snapshot)
+        case "list_days_without_entries": return try daysWithoutEntries(arguments, snapshot: snapshot)
         case "list_holidays": return try holidays(arguments)
         case "get_settings": return settings()
         case "add_entries": return try addEntries(arguments)
@@ -422,10 +451,10 @@ final class AssistantTools {
 
     // MARK: - Reading
 
-    private func overview() throws -> [String: Any] {
+    private func overview(snapshot: Snapshot? = nil) throws -> [String: Any] {
         let now = self.now(), today = now.startOfDayZurich
-        let calculator = makeCalculator(try allAbsences())
-        let hours = WorkSegment.hoursByDay(try context.fetch(FetchDescriptor<WorkSegment>()))
+        let calculator = try snapshot?.calculator ?? makeCalculator(try allAbsences())
+        let hours = try snapshot?.hoursByDay ?? WorkSegment.hoursByDay(try context.fetch(FetchDescriptor<WorkSegment>()))
         let start = preferences.trackingStartDate
         let numbers = OverviewNumbers(calculator: calculator, hours: hours, year: today.zurichYear,
                                       trackingStart: start, now: now)
@@ -466,7 +495,7 @@ final class AssistantTools {
         return format == "json" ? data : ContextExport.markdown(data)
     }
 
-    private func summary(_ arguments: ToolArguments) throws -> [String: Any] {
+    private func summary(_ arguments: ToolArguments, snapshot: Snapshot? = nil) throws -> [String: Any] {
         let (from, to) = try range(arguments, maxDays: 3700)
         let breakdown = try arguments.optionalString("breakdown")?.lowercased() ?? "none"
         guard ["none", "day", "week", "month"].contains(breakdown) else {
@@ -478,10 +507,108 @@ final class AssistantTools {
             return ["from": ToolFormat.day(from), "to": ToolFormat.day(to),
                     "note": "Tracking starts on \(ToolFormat.day(trackingStart)); nothing is counted before it."]
         }
-        let segments = try fetchSegments(from: start, through: to)
-        let calculator = makeCalculator(try allAbsences())
-        let hours = WorkSegment.hoursByDay(segments)
-        let summary = calculator.periodSummary(from: start, to: to, hours: hours)
+        let segments: [WorkSegment]
+        let calculator: WorkHoursCalculator
+        let hours: [Date: Double]
+        if let snapshot {
+            let rangeStart = start.startOfDayZurich, rangeEnd = to.startOfDayZurich.addingDays(1)
+            segments = snapshot.segments.filter { $0.date >= rangeStart && $0.date < rangeEnd }
+            calculator = snapshot.calculator
+            hours = snapshot.hoursByDay
+        } else {
+            segments = try fetchSegments(from: start, through: to)
+            calculator = makeCalculator(try allAbsences())
+            hours = WorkSegment.hoursByDay(segments)
+        }
+
+        var totalAcc = WorkHoursCalculator.PeriodAccumulator()
+        var dayRows: [[String: Any]] = []
+        var weekRows: [[String: Any]] = []
+        var monthRows: [[String: Any]] = []
+        let today = now().startOfDayZurich
+
+        var currentWeek: (weekStart: Date, from: Date, to: Date, expected: Double, worked: Double)?
+        var currentMonth: (year: Int, month: Int, from: Date, to: Date, expected: Double, worked: Double)?
+
+        calculator.walkDays(from: start, through: to) { info, dayYear, dayMonth, mondayWeekday in
+            let day = info.date
+            let worked = hours[day] ?? 0
+            totalAcc.add(info, worked: worked)
+
+            switch breakdown {
+            case "day":
+                guard info.expectedHours > 0 || worked > 0 || info.holiday != nil || info.absence != nil else { break }
+                var row = totals(expected: info.expectedHours, worked: worked)
+                row["date"] = ToolFormat.day(day)
+                row["weekday"] = ToolFormat.weekday(day)
+                if let holiday = info.holiday, info.scheduledHours > 0 {
+                    row["holiday"] = holiday.type == .halfDay ? "\(holiday.name) (half day)" : holiday.name
+                }
+                if let absence = info.absence {
+                    var details = categoryReference(absence.category)
+                    details["days"] = ToolFormat.hours(info.absenceDays)
+                    if info.isOverAllowance { details["over_vacation_allowance"] = true }
+                    row["absence"] = details
+                }
+                if day < today && calculator.isMissingEntries(info, hours: worked) { row["missing_entries"] = true }
+                dayRows.append(row)
+
+            case "week":
+                if var week = currentWeek, mondayWeekday != 0 {
+                    week.to = day
+                    week.expected += info.expectedHours
+                    week.worked += worked
+                    currentWeek = week
+                } else {
+                    if let week = currentWeek {
+                        var row = totals(expected: week.expected, worked: week.worked)
+                        row["week_of"] = ToolFormat.day(week.weekStart)
+                        row["from"] = ToolFormat.day(week.from)
+                        row["to"] = ToolFormat.day(week.to)
+                        weekRows.append(row)
+                    }
+                    let weekStart = mondayWeekday == 0 ? day : day.startOfWeekZurich
+                    currentWeek = (weekStart, day, day, info.expectedHours, worked)
+                }
+
+            case "month":
+                if var month = currentMonth, month.year == dayYear, month.month == dayMonth {
+                    month.to = day
+                    month.expected += info.expectedHours
+                    month.worked += worked
+                    currentMonth = month
+                } else {
+                    if let month = currentMonth {
+                        var row = totals(expected: month.expected, worked: month.worked)
+                        row["month"] = String(format: "%04d-%02d", month.year, month.month)
+                        row["from"] = ToolFormat.day(month.from)
+                        row["to"] = ToolFormat.day(month.to)
+                        monthRows.append(row)
+                    }
+                    currentMonth = (dayYear, dayMonth, day, day, info.expectedHours, worked)
+                }
+
+            default:
+                break
+            }
+        }
+
+        if let week = currentWeek {
+            var row = totals(expected: week.expected, worked: week.worked)
+            row["week_of"] = ToolFormat.day(week.weekStart)
+            row["from"] = ToolFormat.day(week.from)
+            row["to"] = ToolFormat.day(week.to)
+            weekRows.append(row)
+        }
+        if let month = currentMonth {
+            var row = totals(expected: month.expected, worked: month.worked)
+            row["month"] = String(format: "%04d-%02d", month.year, month.month)
+            row["from"] = ToolFormat.day(month.from)
+            row["to"] = ToolFormat.day(month.to)
+            monthRows.append(row)
+        }
+
+        let summary = totalAcc.build()
 
         var result = totals(summary)
         result["from"] = ToolFormat.day(start)
@@ -500,57 +627,28 @@ final class AssistantTools {
         }
 
         switch breakdown {
-        case "day":
-            let today = now().startOfDayZurich
-            result["days"] = start.daysThrough(to).compactMap { day -> [String: Any]? in
-                let info = calculator.classify(date: day)
-                let worked = hours[day] ?? 0
-                guard info.expectedHours > 0 || worked > 0 || info.holiday != nil || info.absence != nil else { return nil }
-                var row = totals(expected: info.expectedHours, worked: worked)
-                row["date"] = ToolFormat.day(day)
-                row["weekday"] = ToolFormat.weekday(day)
-                if let holiday = info.holiday, info.scheduledHours > 0 {
-                    row["holiday"] = holiday.type == .halfDay ? "\(holiday.name) (half day)" : holiday.name
-                }
-                if let absence = info.absence {
-                    var details = categoryReference(absence.category)
-                    details["days"] = ToolFormat.hours(info.absenceDays)
-                    if info.isOverAllowance { details["over_vacation_allowance"] = true }
-                    row["absence"] = details
-                }
-                if day < today && calculator.isMissingEntries(info, hours: worked) { row["missing_entries"] = true }
-                return row
-            }
-        case "week":
-            result["weeks"] = chunks(from: start, to: to, startOf: \.startOfWeekZurich).map { chunk in
-                var row = totals(calculator.periodSummary(from: chunk.from, to: chunk.to, hours: hours))
-                row["week_of"] = ToolFormat.day(chunk.from.startOfWeekZurich)
-                row["from"] = ToolFormat.day(chunk.from)
-                row["to"] = ToolFormat.day(chunk.to)
-                return row
-            }
-        case "month":
-            result["months"] = chunks(from: start, to: to, startOf: \.startOfMonthZurich).map { chunk in
-                var row = totals(calculator.periodSummary(from: chunk.from, to: chunk.to, hours: hours))
-                row["month"] = String(ToolFormat.day(chunk.from).prefix(7))
-                row["from"] = ToolFormat.day(chunk.from)
-                row["to"] = ToolFormat.day(chunk.to)
-                return row
-            }
-        default:
-            break
+        case "day": result["days"] = dayRows
+        case "week": result["weeks"] = weekRows
+        case "month": result["months"] = monthRows
+        default: break
         }
         return result
     }
 
-    private func listEntries(_ arguments: ToolArguments) throws -> [String: Any] {
+    private func listEntries(_ arguments: ToolArguments, snapshot: Snapshot? = nil) throws -> [String: Any] {
         let (from, to) = try range(arguments, maxDays: 3700)
         let limitValue = try arguments.number("limit") ?? 300
         guard (1...2000).contains(limitValue) else { throw ToolError("'limit' must be between 1 and 2000.") }
         let limit = Int(limitValue)
-        var entries = try fetchSegments(from: from, through: to)
+        var entries: [WorkSegment]
+        if let snapshot {
+            let start = from.startOfDayZurich, end = to.startOfDayZurich.addingDays(1)
+            entries = snapshot.segments.filter { $0.date >= start && $0.date < end }
+        } else {
+            entries = try fetchSegments(from: from, through: to)
+        }
         if let reference = try arguments.optionalString("project") {
-            let project = try findProject(reference)
+            let project = try findProject(reference, in: snapshot?.projects)
             entries = entries.filter { $0.project?.persistentModelID == project.persistentModelID }
         }
         var result: [String: Any] = [
@@ -565,16 +663,29 @@ final class AssistantTools {
         return result
     }
 
-    private func listProjects(_ arguments: ToolArguments) throws -> [String: Any] {
+    private func listProjects(_ arguments: ToolArguments, snapshot: Snapshot? = nil) throws -> [String: Any] {
         let includeArchived = try arguments.bool("include_archived") ?? false
-        let projects = try context.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.name)]))
-        return ["projects": projects.filter { includeArchived || !$0.isArchived }.map(projectInfo)]
+        let projects = try snapshot?.projects ?? context.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.name)]))
+        let statsByProject = snapshot?.projectStats ?? WorkSegment.statsByProject(in: context)
+        return ["projects": projects.filter { includeArchived || !$0.isArchived }.map {
+            projectInfo($0, stats: statsByProject[$0.persistentModelID] ?? WorkSegment.ProjectStats())
+        }]
     }
 
-    private func listAbsences(_ arguments: ToolArguments) throws -> [String: Any] {
+    private func listAbsences(_ arguments: ToolArguments, snapshot: Snapshot? = nil) throws -> [String: Any] {
         let (from, to) = try range(arguments, maxDays: 3700)
-        let calculator = makeCalculator(try allAbsences())
-        let absences = try fetchAbsences(from: from, through: to)
+        let calculator: WorkHoursCalculator
+        let absences: [VacationDay]
+        if let snapshot {
+            calculator = snapshot.calculator
+            let start = from.startOfDayZurich, end = to.startOfDayZurich.addingDays(1)
+            absences = snapshot.absences.filter { $0.date >= start && $0.date < end }
+        } else {
+            let all = try allAbsences()
+            calculator = makeCalculator(all)
+            let start = from.startOfDayZurich, end = to.startOfDayZurich.addingDays(1)
+            absences = all.filter { $0.date >= start && $0.date < end }
+        }
         return ["absences": absences.map { absence -> [String: Any] in
             let info = calculator.classify(date: absence.date)
             var row = categoryReference(absence.entry.category)
@@ -598,10 +709,10 @@ final class AssistantTools {
         return ["categories": builtIn + custom]
     }
 
-    private func vacation(_ arguments: ToolArguments) throws -> [String: Any] {
+    private func vacation(_ arguments: ToolArguments, snapshot: Snapshot? = nil) throws -> [String: Any] {
         let year = try parseYear(arguments)
-        let all = try allAbsences()
-        let calculator = makeCalculator(all)
+        let all = try snapshot?.absences ?? allAbsences()
+        let calculator = snapshot?.calculator ?? makeCalculator(all)
         var result = budget(calculator.vacationBudget(year: year), year: year)
         result["days"] = all.filter { $0.date.zurichYear == year && $0.entry.category.rule == .vacation }.compactMap { absence -> [String: Any]? in
             let info = calculator.classify(date: absence.date)
@@ -615,13 +726,13 @@ final class AssistantTools {
         return result
     }
 
-    private func daysWithoutEntries(_ arguments: ToolArguments) throws -> [String: Any] {
+    private func daysWithoutEntries(_ arguments: ToolArguments, snapshot: Snapshot? = nil) throws -> [String: Any] {
         let today = now().startOfDayZurich
         let from = max(try arguments.optionalString("from").map(parseDay) ?? .distantPast, preferences.trackingStartDate)
         let to = min(try arguments.optionalString("to").map(parseDay) ?? today, today.addingDays(-1))
         guard from <= to else { return ["count": 0, "days": []] }
-        let calculator = makeCalculator(try allAbsences())
-        let hours = WorkSegment.hoursByDay(try fetchSegments(from: from, through: to))
+        let calculator = try snapshot?.calculator ?? makeCalculator(try allAbsences())
+        let hours = try snapshot?.hoursByDay ?? WorkSegment.hoursByDay(try fetchSegments(from: from, through: to))
         let days = calculator.missingEntryDays(from: from, to: to, hours: hours)
         return ["count": days.count, "days": days.map { day -> [String: Any] in
             ["date": ToolFormat.day(day), "weekday": ToolFormat.weekday(day),
@@ -675,6 +786,8 @@ final class AssistantTools {
             throw ToolError("Pass at least one entry in 'entries'.")
         }
         guard items.count <= 200 else { throw ToolError("Add at most 200 entries at a time.") }
+        let projects = try context.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.name)]))
+        var segmentsByDay: [Date: [WorkSegment]] = [:]
         var planned: [PlannedEntry] = []
         for (index, item) in items.enumerated() {
             do {
@@ -683,9 +796,14 @@ final class AssistantTools {
                 let day = try parseDay(entry.string("date"))
                 let start = try ToolFormat.parseTime(entry.string("start"), on: day, isEnd: false)
                 let end = try ToolFormat.parseTime(entry.string("end"), on: day, isEnd: true)
-                let project = try activeProject(entry.string("project"))
+                let project = try activeProject(entry.string("project"), in: projects)
+                let existingOnDay = segmentsByDay[day] ?? {
+                    let fetched = EntryActions.segments(on: day, in: context)
+                    segmentsByDay[day] = fetched
+                    return fetched
+                }()
                 if let problem = EntryActions.problem(start: start, end: end, on: day,
-                                                      others: EntryActions.segments(on: day, in: context)) {
+                                                      others: existingOnDay) {
                     throw ToolError(problem)
                 }
                 if let other = planned.firstIndex(where: { $0.day == day && start < $0.end && end > $0.start }) {
@@ -745,10 +863,10 @@ final class AssistantTools {
     private func deleteEntries(_ arguments: ToolArguments) throws -> [String: Any] {
         guard let ids = try arguments.list("ids"), !ids.isEmpty else { throw ToolError("Pass the entry ids in 'ids'.") }
         guard let ids = ids as? [String] else { throw ToolError("'ids' must list entry ids (strings).") }
-        var found: [WorkSegment] = [], missing: [String] = []
+        var found: [WorkSegment] = [], seen = Set<PersistentIdentifier>(), missing: [String] = []
         for id in ids {
             if let segment = try? findEntry(id) {
-                if !found.contains(where: { $0.persistentModelID == segment.persistentModelID }) { found.append(segment) }
+                if seen.insert(segment.persistentModelID).inserted { found.append(segment) }
             } else {
                 missing.append(id)
             }
@@ -876,7 +994,7 @@ final class AssistantTools {
         let color = try arguments.optionalString("color").map(parseColor) ?? Project.suggestedColor(existing: projects)
         let project = Project(name: name, color: color)
         try save { context.insert(project) }
-        return projectInfo(project)
+        return projectInfo(project, stats: WorkSegment.ProjectStats())
     }
 
     private func updateProject(_ arguments: ToolArguments) throws -> [String: Any] {
@@ -890,7 +1008,12 @@ final class AssistantTools {
             if let color { project.color = color }
             if let archived { project.isArchived = archived }
         }
-        return projectInfo(project)
+        let projectID = project.persistentModelID
+        let segments = (try? context.fetch(FetchDescriptor<WorkSegment>(
+            predicate: #Predicate { $0.project?.persistentModelID == projectID }
+        ))) ?? []
+        let stats = WorkSegment.statsByProject(segments)[projectID] ?? WorkSegment.ProjectStats()
+        return projectInfo(project, stats: stats)
     }
 
     private func deleteProject(_ arguments: ToolArguments) throws -> [String: Any] {
@@ -898,8 +1021,12 @@ final class AssistantTools {
         if timer.isRunning && timer.projectID == project.persistentModelID {
             throw ToolError("The timer is running for '\(project.name)'. Stop it first.")
         }
-        guard project.segments.isEmpty else {
-            throw ToolError("'\(project.name)' has \(project.segments.count) time entries. Delete or move them first, or archive the project.")
+        let projectID = project.persistentModelID
+        let entryCount = try context.fetchCount(FetchDescriptor<WorkSegment>(
+            predicate: #Predicate { $0.project?.persistentModelID == projectID }
+        ))
+        guard entryCount == 0 else {
+            throw ToolError("'\(project.name)' has \(entryCount) time entries. Delete or move them first, or archive the project.")
         }
         let name = project.name
         try save { context.delete(project) }
@@ -982,6 +1109,10 @@ final class AssistantTools {
     private func callSummary(_ arguments: ToolArguments) throws -> [String: Any] {
         let (from, to) = try range(arguments, maxDays: 3700)
         let calls = try context.fetch(PhoneCall.descriptor(from: from, through: to))
+        return callSummary(calls: calls, from: from, to: to)
+    }
+
+    func callSummary(calls: [PhoneCall], from: Date, to: Date) -> [String: Any] {
         func rows(_ groups: [CallGroup], _ key: String) -> [[String: Any]] {
             groups.map { group in
                 var row = groupInfo(group)
@@ -1019,7 +1150,6 @@ final class AssistantTools {
 
     private func updateCall(_ arguments: ToolArguments) throws -> [String: Any] {
         let call = try findCall(arguments.string("id"))
-        let others = try context.fetch(CallSuggestions.source).filter { $0.persistentModelID != call.persistentModelID }
         let caller = try arguments.optionalString("caller")
         if caller?.isEmpty == true { throw ToolError("'caller' can't be empty.") }
         let topic = try arguments.optionalString("topic")
@@ -1031,6 +1161,12 @@ final class AssistantTools {
         if let text = try arguments.optionalString("at") {
             date = text.count > 5 ? try ToolFormat.parseMoment(text, now: now())
                                   : try ToolFormat.parseTime(text, on: call.date.startOfDayZurich, isEnd: false)
+        }
+        let others: [PhoneCall]
+        if caller != nil || topic != nil {
+            others = try context.fetch(CallSuggestions.source).filter { $0.persistentModelID != call.persistentModelID }
+        } else {
+            others = []
         }
         let before = callInfo(call)
         try save {
@@ -1048,10 +1184,10 @@ final class AssistantTools {
     private func deleteCalls(_ arguments: ToolArguments) throws -> [String: Any] {
         guard let ids = try arguments.list("ids"), !ids.isEmpty else { throw ToolError("Pass the call ids in 'ids'.") }
         guard let ids = ids as? [String] else { throw ToolError("'ids' must list call ids (strings).") }
-        var found: [PhoneCall] = [], missing: [String] = []
+        var found: [PhoneCall] = [], seen = Set<PersistentIdentifier>(), missing: [String] = []
         for id in ids {
             if let call = try? findCall(id) {
-                if !found.contains(where: { $0.persistentModelID == call.persistentModelID }) { found.append(call) }
+                if seen.insert(call.persistentModelID).inserted { found.append(call) }
             } else {
                 missing.append(id)
             }
@@ -1249,8 +1385,8 @@ final class AssistantTools {
     }
 
     /// A project by id or name (ignoring case and diacritics), archived ones included.
-    private func findProject(_ reference: String) throws -> Project {
-        let projects = try context.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.name)]))
+    private func findProject(_ reference: String, in prefetched: [Project]? = nil) throws -> Project {
+        let projects = try prefetched ?? context.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.name)]))
         if let uuid = UUID(uuidString: reference), let match = projects.first(where: { $0.syncID == uuid }) { return match }
         let matches = projects.filter { $0.name.compare(reference, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
         if let match = matches.first(where: { !$0.isArchived }) ?? matches.first { return match }
@@ -1258,8 +1394,8 @@ final class AssistantTools {
         throw ToolError("There's no project called '\(reference)'. Projects: \(names.isEmpty ? "none yet" : names.joined(separator: ", ")).")
     }
 
-    private func activeProject(_ reference: String) throws -> Project {
-        let project = try findProject(reference)
+    private func activeProject(_ reference: String, in prefetched: [Project]? = nil) throws -> Project {
+        let project = try findProject(reference, in: prefetched)
         guard !project.isArchived else {
             throw ToolError("'\(project.name)' is archived. Restore it with update_project (archived: false) first.")
         }
@@ -1397,17 +1533,16 @@ final class AssistantTools {
         return info
     }
 
-    private func projectInfo(_ project: Project) -> [String: Any] {
-        let segments = project.segments
+    private func projectInfo(_ project: Project, stats: WorkSegment.ProjectStats) -> [String: Any] {
         var info: [String: Any] = [
             "id": project.syncID?.uuidString ?? "",
             "name": project.name,
             "color": project.color.rawValue,
             "archived": project.isArchived,
-            "entries": segments.count,
-            "total_hours": ToolFormat.hours(segments.reduce(0) { $0 + $1.durationHours }),
+            "entries": stats.count,
+            "total_hours": ToolFormat.hours(stats.hours),
         ]
-        if let last = segments.map(\.date).max() { info["last_worked"] = ToolFormat.day(last) }
+        if stats.count > 0 { info["last_worked"] = ToolFormat.day(stats.lastWorked) }
         if timer.isRunning && timer.projectID == project.persistentModelID { info["timer_running"] = true }
         return info
     }
@@ -1428,19 +1563,6 @@ final class AssistantTools {
         return ["running": true, "project": nullable(timer.project(in: context)?.name),
                 "started": ToolFormat.moment(started),
                 "elapsed_hours": ToolFormat.hours(max(0, now().timeIntervalSince(started)) / 3600)]
-    }
-
-    /// `from…to` cut where `startOf` changes (weeks, months).
-    private func chunks(from: Date, to: Date, startOf: KeyPath<Date, Date>) -> [(from: Date, to: Date)] {
-        var result: [(from: Date, to: Date)] = []
-        for day in from.daysThrough(to) {
-            if let last = result.last, last.to[keyPath: startOf] == day[keyPath: startOf] {
-                result[result.count - 1].to = day
-            } else {
-                result.append((day, day))
-            }
-        }
-        return result
     }
 }
 

@@ -9,24 +9,30 @@ struct TimerControl: View {
     @Query(filter: #Predicate<Project> { !$0.isArchived }, sort: \Project.name) private var projects: [Project]
 
     var body: some View {
-        if timer.isRunning {
-            Button {
-                timer.stop(context: modelContext)
-            } label: {
-                Label(tr("Stop %@", TimeFormatting.clock(timer.elapsed)), systemImage: "stop.circle.fill")
-                    .labelStyle(.titleAndIcon)
-                    .monospacedDigit()
+        Group {
+            if timer.isRunning {
+                Button {
+                    timer.stop(context: modelContext)
+                } label: {
+                    Label(tr("Stop %@", TimeFormatting.clock(timer.elapsed)), systemImage: "stop.circle.fill")
+                        .labelStyle(.titleAndIcon)
+                        .monospacedDigit()
+                }
+                .tint(.red)
+                .help(tr("Stop the timer and save the tracked time (%@)", timer.runningProjectName ?? ""))
+            } else {
+                Menu {
+                    ProjectStartButtons(projects: projects) { timer.start(project: $0) }
+                } label: {
+                    Label(tr("Start Timer"), systemImage: "play.circle")
+                }
+                .disabled(projects.isEmpty)
+                .help(tr("Start a timer for a project"))
             }
-            .tint(.red)
-            .help(tr("Stop the timer and save the tracked time (%@)", timer.project(in: modelContext)?.name ?? ""))
-        } else {
-            Menu {
-                ProjectStartButtons(projects: projects) { timer.start(project: $0) }
-            } label: {
-                Label(tr("Start Timer"), systemImage: "play.circle")
-            }
-            .disabled(projects.isEmpty)
-            .help(tr("Start a timer for a project"))
+        }
+        .onAppear { timer.refreshProjectName(in: modelContext) }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            timer.refreshProjectName(in: modelContext)
         }
     }
 }
@@ -36,15 +42,27 @@ private struct ProjectStartButtons: View {
     @Environment(\.modelContext) private var modelContext
     let projects: [Project]
     let action: (Project) -> Void
+    @State private var lastUsedProject: Project?
 
     var body: some View {
-        let last = EntryActions.lastUsedProject(in: modelContext)
-        if let last {
-            Button(last.name) { action(last) }
-            Divider()
+        Group {
+            if let last = lastUsedProject, projects.contains(where: { $0 === last }) {
+                Button(last.name) { action(last) }
+                Divider()
+                ForEach(projects.filter { $0 !== last }) { project in
+                    Button(project.name) { action(project) }
+                }
+            } else {
+                ForEach(projects) { project in
+                    Button(project.name) { action(project) }
+                }
+            }
         }
-        ForEach(projects.filter { $0 !== last }) { project in
-            Button(project.name) { action(project) }
+        .task(id: projects.map(\.persistentModelID)) {
+            lastUsedProject = EntryActions.lastUsedProject(in: modelContext)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            lastUsedProject = EntryActions.lastUsedProject(in: modelContext)
         }
     }
 }
@@ -67,11 +85,55 @@ struct MenuBarLabel: View {
 /// Menu bar window: today at a glance plus timer controls.
 struct MenuBarContent: View {
     var body: some View {
-        // Re-evaluate every minute so "today" rolls over at midnight.
+        // Re-evaluate every minute so "today" rolls over at midnight in Zurich, whatever
+        // this Mac's time zone (MenuBarToday only recomputes when the day changes).
         TimelineView(.everyMinute) { context in
             MenuBarToday(today: context.date.startOfDayZurich)
         }
         .frame(width: 300)
+    }
+}
+
+/// Isolated elapsed-time header so timer ticks never rerun `WorkHoursCalculator` in `MenuBarToday`.
+private struct MenuBarHoursHeader: View {
+    @Environment(WorkTimer.self) private var timer
+    let baseDayHours: Double
+    let expectedDayHours: Double
+    let baseWeekBalance: Double
+
+    var body: some View {
+        let running = timer.isRunning ? timer.elapsed / 3600 : 0
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tr("Today")).font(.caption).foregroundStyle(.secondary)
+                Text(TimeFormatting.hours(baseDayHours + running))
+                    .font(.title2.bold().monospacedDigit())
+                Text(tr("of %@ expected", TimeFormatting.hours(expectedDayHours)))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(tr("This Week")).font(.caption).foregroundStyle(.secondary)
+                Text(TimeFormatting.signedHours(baseWeekBalance + running))
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(baseWeekBalance + running >= 0 ? .green : .red)
+            }
+        }
+    }
+}
+
+/// Isolated stop button so timer ticks only redraw this label.
+private struct MenuBarStopButton: View {
+    @Environment(WorkTimer.self) private var timer
+    let onStop: () -> Void
+
+    var body: some View {
+        Button(role: .destructive, action: onStop) {
+            Label(tr("Stop %@", TimeFormatting.clock(timer.elapsed)), systemImage: "stop.fill")
+                .monospacedDigit()
+        }
+        .buttonStyle(.glassProminent)
+        .tint(.red)
     }
 }
 
@@ -100,45 +162,24 @@ private struct MenuBarToday: View {
     var body: some View {
         let calculator = preferences.calculator(absences: VacationDay.lookup(absences))
         let hours = WorkSegment.hoursByDay(weekSegments)
-        let running = timer.isRunning ? timer.elapsed / 3600 : 0
         let start = preferences.trackingStartDate
         let day = today >= start ? calculator.periodSummary(from: today, to: today, hours: hours) : .empty
         let weekStart = max(today.startOfWeekZurich, start)
         let week = weekStart <= today ? calculator.periodSummary(from: weekStart, to: today, hours: hours) : .empty
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tr("Today")).font(.caption).foregroundStyle(.secondary)
-                    Text(TimeFormatting.hours(day.actualHours + running))
-                        .font(.title2.bold().monospacedDigit())
-                    Text(tr("of %@ expected", TimeFormatting.hours(day.expectedHours)))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(tr("This Week")).font(.caption).foregroundStyle(.secondary)
-                    Text(TimeFormatting.signedHours(week.balance + running))
-                        .font(.headline.monospacedDigit())
-                        .foregroundStyle(week.balance + running >= 0 ? .green : .red)
-                }
-            }
+            MenuBarHoursHeader(baseDayHours: day.actualHours, expectedDayHours: day.expectedHours, baseWeekBalance: week.balance)
 
             Divider()
 
             if timer.isRunning {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(tr("%@ · since %@", timer.project(in: modelContext)?.name ?? "",
+                    Label(tr("%@ · since %@", timer.runningProjectName ?? "",
                              TimeField.format(timer.startedAt ?? Date())),
                           systemImage: "timer")
                         .font(.subheadline)
                     HStack {
-                        Button(role: .destructive) { timer.stop(context: modelContext) } label: {
-                            Label(tr("Stop %@", TimeFormatting.clock(timer.elapsed)), systemImage: "stop.fill")
-                                .monospacedDigit()
-                        }
-                        .buttonStyle(.glassProminent)
-                        .tint(.red)
+                        MenuBarStopButton { timer.stop(context: modelContext) }
                         Menu(tr("Switch Project")) {
                             ForEach(projects) { project in
                                 Button(project.name) { timer.switchProject(to: project, context: modelContext) }
@@ -194,9 +235,13 @@ private struct MenuBarToday: View {
         }
         .padding(16)
         .onAppear {
+            timer.refreshProjectName(in: modelContext)
             if selectedProject == nil {
                 selectedProject = EntryActions.lastUsedProject(in: modelContext) ?? projects.first
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            timer.refreshProjectName(in: modelContext)
         }
     }
 

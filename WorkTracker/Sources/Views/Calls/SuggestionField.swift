@@ -34,6 +34,7 @@ struct SuggestionField: NSViewRepresentable {
         comboBox.stringValue = text
         context.coordinator.lastValue = text
         context.coordinator.lastFocusRequest = focusRequest
+        context.coordinator.lastSuggestions = suggestions
         return comboBox
     }
 
@@ -47,7 +48,10 @@ struct SuggestionField: NSViewRepresentable {
     func updateNSView(_ comboBox: NSComboBox, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        comboBox.reloadData()
+        if suggestions != coordinator.lastSuggestions {
+            coordinator.lastSuggestions = suggestions
+            comboBox.reloadData()
+        }
         // Changed from outside (a suggestion button, a cleared draft): show it, also
         // while the field is being edited.
         if text != coordinator.lastValue {
@@ -66,6 +70,7 @@ struct SuggestionField: NSViewRepresentable {
         var parent: SuggestionField
         var lastValue = ""
         var lastFocusRequest = 0
+        var lastSuggestions: [String] = []
 
         init(_ parent: SuggestionField) { self.parent = parent }
 

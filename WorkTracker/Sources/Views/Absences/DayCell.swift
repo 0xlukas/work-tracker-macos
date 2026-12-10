@@ -3,7 +3,8 @@ import AppKit
 
 /// One clickable day in the Absences grid (AppKit-backed for reliable Shift-clicks).
 struct DayCell: NSViewRepresentable {
-    let date: Date
+    let dayText: String
+    let weekdayText: String
     let absence: VacationDay?
     let isHalfDayHoliday: Bool
     let isOverAllowance: Bool
@@ -23,24 +24,44 @@ struct DayCell: NSViewRepresentable {
     }
 
     private func updateAppearance(_ view: DayCellNSView) {
-        view.configure(
-            dayText: date.formatted(.app.day()),
-            weekdayText: date.formatted(.app.weekday(.abbreviated)),
+        view.configure(DayCellNSView.Config(
+            dayText: dayText,
+            weekdayText: weekdayText,
             category: absence?.categoryDetails,
             isHalfDayAbsence: absence?.isHalfDay == true,
             isHalfDayHoliday: isHalfDayHoliday,
             isOverAllowance: isOverAllowance,
             isLastClicked: isLastClicked
-        )
+        ))
     }
 }
 
 final class DayCellNSView: NSView {
+    struct Config: Equatable {
+        let dayText: String
+        let weekdayText: String
+        let category: CategoryDetails?
+        let isHalfDayAbsence: Bool
+        let isHalfDayHoliday: Bool
+        let isOverAllowance: Bool
+        let isLastClicked: Bool
+    }
+
+    private static var symbolCache: [String: NSImage] = [:]
+
+    private static func cachedSymbol(named name: String) -> NSImage? {
+        if let cached = symbolCache[name] { return cached }
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        symbolCache[name] = image
+        return image
+    }
+
     var action: ((Bool) -> Void)?
 
     private let weekdayLabel = NSTextField(labelWithString: "")
     private let dayLabel = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
+    private var currentConfig: Config?
     private var category: CategoryDetails?
     private var isHalfDayAbsence = false
     private var isHalfDayHoliday = false
@@ -94,28 +115,30 @@ final class DayCellNSView: NSView {
         iconView.frame = NSRect(x: bounds.width - 12, y: 3, width: 9, height: 9)
     }
 
-    func configure(dayText: String, weekdayText: String, category: CategoryDetails?,
-                   isHalfDayAbsence: Bool, isHalfDayHoliday: Bool, isOverAllowance: Bool, isLastClicked: Bool) {
-        dayLabel.stringValue = dayText
-        weekdayLabel.stringValue = weekdayText
-        self.category = category
-        self.isHalfDayAbsence = isHalfDayAbsence
-        self.isHalfDayHoliday = isHalfDayHoliday
-        self.isOverAllowance = isOverAllowance
-        self.isLastClicked = isLastClicked
+    func configure(_ config: Config) {
+        guard config != currentConfig else { return }
+        currentConfig = config
 
-        let icon = isOverAllowance ? "exclamationmark.triangle.fill" : category?.icon
-        iconView.image = icon.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: category?.name) }
-        iconView.isHidden = category == nil
+        dayLabel.stringValue = config.dayText
+        weekdayLabel.stringValue = config.weekdayText
+        self.category = config.category
+        self.isHalfDayAbsence = config.isHalfDayAbsence
+        self.isHalfDayHoliday = config.isHalfDayHoliday
+        self.isOverAllowance = config.isOverAllowance
+        self.isLastClicked = config.isLastClicked
+
+        let icon = config.isOverAllowance ? "exclamationmark.triangle.fill" : config.category?.icon
+        iconView.image = icon.flatMap(Self.cachedSymbol(named:))
+        iconView.isHidden = config.category == nil
         var stateText: String
-        if let category {
-            stateText = isHalfDayAbsence ? tr("%@ (half day)", category.name) : category.name
-            if isOverAllowance { stateText += " " + tr("(over allowance)") }
+        if let category = config.category {
+            stateText = config.isHalfDayAbsence ? tr("%@ (half day)", category.name) : category.name
+            if config.isOverAllowance { stateText += " " + tr("(over allowance)") }
         } else {
-            stateText = isHalfDayHoliday ? tr("half-day holiday") : tr("no absence")
+            stateText = config.isHalfDayHoliday ? tr("half-day holiday") : tr("no absence")
         }
         toolTip = stateText
-        setAccessibilityLabel(tr("%@ %@, %@", weekdayText, dayText, stateText))
+        setAccessibilityLabel(tr("%@ %@, %@", config.weekdayText, config.dayText, stateText))
 
         updateColors()
     }

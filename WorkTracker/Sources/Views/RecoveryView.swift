@@ -60,6 +60,7 @@ struct RecoveryView: View {
         }
         .padding(28)
         .frame(minWidth: 620, minHeight: 380)
+        .onAppear { backups.refresh() }
         .confirmationDialog(tr("Restore the latest backup?"), isPresented: $confirmRestore) {
             Button(tr("Restore and Restart"), role: .destructive) {
                 if let latest = backups.snapshots.first { backups.restore(latest) }

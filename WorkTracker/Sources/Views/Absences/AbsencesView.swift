@@ -24,19 +24,76 @@ struct AbsencesView: View {
         allAbsences.filter { $0.date.zurichYear == selectedYear }
     }
 
-    var body: some View {
-        let calculator = preferences.calculator(absences: VacationDay.lookup(allAbsences))
+    private struct EligibleDay: Identifiable {
+        let summary: DaySummary
+        let dayText: String
+        let weekdayText: String
+        var id: Date { summary.date }
+    }
+
+    private struct MonthGroup: Identifiable {
+        let month: Int
+        let name: String
+        let days: [EligibleDay]
+        var id: Int { month }
+    }
+
+    /// Classify the whole selected year in a single pass, producing the year summary,
+    /// month groups of eligible days, and pre-formatted day/weekday strings.
+    private func yearData(calculator: WorkHoursCalculator) -> (summary: PeriodSummary, groups: [MonthGroup], eligible: Set<Date>) {
         let yearStart = Calendar.zurich.zurichDate(year: selectedYear, month: 1, day: 1)
         let yearEnd = Calendar.zurich.zurichDate(year: selectedYear, month: 12, day: 31)
-        let summary = calculator.periodSummary(from: yearStart, to: yearEnd, hours: [:])
+        let monthNames = Localization.standaloneMonthSymbols
+        let weekdayStyle = Date.FormatStyle.app.weekday(.abbreviated)
+        var weekdayLabels = Array<String?>(repeating: nil, count: 7)
+
+        var acc = WorkHoursCalculator.PeriodAccumulator()
+        var byMonth: [[EligibleDay]] = Array(repeating: [], count: 12)
+        var eligible = Set<Date>()
+        var currentMonth = 0
+        var dayNumber = 0
+
+        calculator.walkDays(from: yearStart, through: yearEnd) { day, _, month, mondayWeekday in
+            if month != currentMonth {
+                currentMonth = month
+                dayNumber = 1
+            } else {
+                dayNumber += 1
+            }
+            acc.add(day, worked: 0)
+            if day.scheduledHours > 0 && !day.isFullDayHoliday {
+                eligible.insert(day.date)
+                let weekdayText = weekdayLabels[mondayWeekday] ?? {
+                    let formatted = day.date.formatted(weekdayStyle)
+                    weekdayLabels[mondayWeekday] = formatted
+                    return formatted
+                }()
+                byMonth[month - 1].append(EligibleDay(
+                    summary: day,
+                    dayText: String(dayNumber),
+                    weekdayText: weekdayText
+                ))
+            }
+        }
+
+        let groups = (1...12).compactMap { month -> MonthGroup? in
+            let days = byMonth[month - 1]
+            return days.isEmpty ? nil : MonthGroup(month: month, name: monthNames[month - 1], days: days)
+        }
+        return (acc.build(), groups, eligible)
+    }
+
+    var body: some View {
+        let calculator = preferences.calculator(absences: VacationDay.lookup(allAbsences))
+        let data = yearData(calculator: calculator)
         let budget = calculator.vacationBudget(year: selectedYear)
-        let absences = Dictionary(absencesForYear.map { ($0.date.startOfDayZurich, $0) }, uniquingKeysWith: { first, _ in first })
-        let eligible = yearStart.daysThrough(yearEnd).filter { calculator.isAbsenceEligible($0) }
+        let yearAbsences = absencesForYear
+        let absences = Dictionary(yearAbsences.map { ($0.date.startOfDayZurich, $0) }, uniquingKeysWith: { first, _ in first })
 
         VStack(alignment: .leading, spacing: 0) {
             // Header: budget/counter for the selected type + how the grid works
             HStack(alignment: .top, spacing: 16) {
-                counterCard(summary: summary, budget: budget)
+                counterCard(summary: data.summary, budget: budget)
 
                 Spacer(minLength: 0)
 
@@ -62,22 +119,23 @@ struct AbsencesView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    ForEach(monthGroups(eligible), id: \.month) { group in
+                    ForEach(data.groups) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(group.name)
                                 .font(.subheadline.bold())
 
                             FlowLayout(spacing: 3) {
-                                ForEach(group.days, id: \.self) { date in
-                                    let day = calculator.classify(date: date)
+                                ForEach(group.days) { item in
+                                    let date = item.summary.date
                                     DayCell(
-                                        date: date,
+                                        dayText: item.dayText,
+                                        weekdayText: item.weekdayText,
                                         absence: absences[date],
-                                        isHalfDayHoliday: day.isHalfDayHoliday,
-                                        isOverAllowance: day.isOverAllowance,
+                                        isHalfDayHoliday: item.summary.isHalfDayHoliday,
+                                        isOverAllowance: item.summary.isOverAllowance,
                                         isLastClicked: lastClickedDate == date
                                     ) { isShift in
-                                        handleClick(date, shift: isShift, absences: absencesForYear, eligible: Set(eligible))
+                                        handleClick(date, shift: isShift, absences: yearAbsences, eligible: data.eligible)
                                     }
                                 }
                             }
@@ -91,7 +149,9 @@ struct AbsencesView: View {
         .navigationTitle(tr("Absences"))
         .toolbar {
             ToolbarItem {
-                YearPicker(selection: $selectedYear, dataYears: allAbsences.map(\.date.zurichYear))
+                YearPicker(selection: $selectedYear,
+                           minDataYear: allAbsences.first?.date.zurichYear,
+                           maxDataYear: allAbsences.last?.date.zurichYear)
             }
             .visibilityPriority(.high)
 
@@ -131,15 +191,6 @@ struct AbsencesView: View {
             if !isBuiltIn && !ids.contains(where: { $0.uuidString == mode }) {
                 mode = AbsenceType.vacation.rawValue
             }
-        }
-    }
-
-    private func monthGroups(_ days: [Date]) -> [(month: Int, name: String, days: [Date])] {
-        let formatter = DateFormatter()
-        formatter.locale = Localization.locale
-        let grouped = Dictionary(grouping: days) { Calendar.zurich.component(.month, from: $0) }
-        return grouped.sorted { $0.key < $1.key }.map { month, days in
-            (month, formatter.standaloneMonthSymbols[month - 1].capitalized(with: Localization.locale), days.sorted())
         }
     }
 
@@ -216,12 +267,13 @@ struct AbsencesView: View {
 struct YearPicker: View {
     @Environment(Preferences.self) private var preferences
     @Binding var selection: Int
-    let dataYears: [Int]
+    let minDataYear: Int?
+    let maxDataYear: Int?
 
     var body: some View {
         let current = Date().zurichYear
-        let low = min(dataYears.min() ?? current, preferences.trackingStartDate.zurichYear, current, selection)
-        let high = max(dataYears.max() ?? current, current + 1, selection)
+        let low = min(minDataYear ?? current, preferences.trackingStartDate.zurichYear, current, selection)
+        let high = max(maxDataYear ?? current, current + 1, selection)
         Picker(tr("Year"), selection: $selection) {
             ForEach(Array(low...high).reversed(), id: \.self) { year in
                 Text(String(year)).tag(year)

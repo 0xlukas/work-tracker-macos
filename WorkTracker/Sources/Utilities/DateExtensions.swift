@@ -73,3 +73,16 @@ extension FormatStyle where Self == Date.FormatStyle {
         Date.FormatStyle(locale: Localization.locale, calendar: .zurich, timeZone: .zurich)
     }
 }
+
+extension Date {
+    /// Reusable ISO-8601 date-only style in Zurich time (`YYYY-MM-DD`).
+    static let zurichISODateStyle = Date.ISO8601FormatStyle(timeZone: .zurich).year().month().day()
+
+    /// Reusable UTC ISO-8601 style for filename timestamps.
+    private static let filenameTimestampStyle = Date.ISO8601FormatStyle()
+
+    /// UTC ISO-8601 timestamp with colons replaced by dashes, safe for filenames.
+    var filenameTimestamp: String {
+        formatted(Self.filenameTimestampStyle).replacingOccurrences(of: ":", with: "-")
+    }
+}

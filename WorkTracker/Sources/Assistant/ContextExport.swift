@@ -19,8 +19,9 @@ enum ContextExport {
         let year = today.zurichYear
         let yearStart = Calendar.zurich.zurichDate(year: year, month: 1, day: 1)
         let nextYearEnd = Calendar.zurich.zurichDate(year: year + 1, month: 12, day: 31)
+        let snapshot = try tools.makeSnapshot()
         func call(_ name: String, _ arguments: [String: Any] = [:]) throws -> [String: Any] {
-            try tools.call(name, ToolArguments(arguments)) as? [String: Any] ?? [:]
+            try tools.call(name, ToolArguments(arguments), snapshot: snapshot) as? [String: Any] ?? [:]
         }
 
         var data: [String: Any] = [
@@ -44,7 +45,7 @@ enum ContextExport {
         data["upcoming_holidays"] = holidays.filter {
             ($0["date"] as? String ?? "") >= ToolFormat.day(today) && $0["on_a_working_day"] as? Bool == true
         }.prefix(8).map { $0 }
-        data["absence_runs"] = try absenceRuns(tools, from: yearStart, through: nextYearEnd)
+        data["absence_runs"] = absenceRuns(snapshot: snapshot, from: yearStart, through: nextYearEnd)
         if tools.preferences.callTrackingEnabled {
             // Aggregates only: callers are people (the user's clients and colleagues), and
             // topics are free text that can name them. The full call log stays behind the
@@ -52,10 +53,11 @@ enum ContextExport {
             func aggregate(_ summary: [String: Any]) -> [String: Any] {
                 summary.filter { !["callers", "topics"].contains($0.key) }
             }
-            data["calls_this_month"] = aggregate(try call("get_call_summary", ["from": ToolFormat.day(today.startOfMonthZurich),
-                                                                               "to": ToolFormat.day(today)]))
-            data["calls_this_year"] = aggregate(try call("get_call_summary", ["from": ToolFormat.day(yearStart),
-                                                                              "to": ToolFormat.day(today)]))
+            let monthStart = today.startOfMonthZurich
+            let yearCalls = try tools.context.fetch(PhoneCall.descriptor(from: yearStart, through: today))
+            let monthCalls = yearCalls.filter { $0.date >= monthStart }
+            data["calls_this_month"] = aggregate(tools.callSummary(calls: monthCalls, from: monthStart, to: today))
+            data["calls_this_year"] = aggregate(tools.callSummary(calls: yearCalls, from: yearStart, to: today))
         }
         return data
     }
@@ -64,10 +66,9 @@ enum ContextExport {
     /// can't take an absence (weekends, days without scheduled hours, full-day holidays)
     /// don't break a run, a scheduled Saturday or a half-day holiday without an absence
     /// does, and half days are runs of their own.
-    private static func absenceRuns(_ tools: AssistantTools, from: Date, through to: Date) throws -> [[String: Any]] {
-        let absences = try tools.context.fetch(FetchDescriptor<VacationDay>(sortBy: [SortDescriptor(\.date)]))
-        let lookup = VacationDay.lookup(absences)
-        let calculator = tools.preferences.calculator(absences: lookup)
+    private static func absenceRuns(snapshot: AssistantTools.Snapshot, from: Date, through to: Date) -> [[String: Any]] {
+        let lookup = snapshot.absenceLookup
+        let calculator = snapshot.calculator
         var runs: [[String: Any]] = []
         var current: (entry: AbsenceEntry, first: Date, last: Date, days: Double)?
         func close() {
@@ -81,7 +82,7 @@ enum ContextExport {
             let entry = lookup[day]!
             let counted = calculator.classify(date: day).absenceDays
             if let run = current, !entry.isHalfDay, !run.entry.isHalfDay, entry.category.id == run.entry.category.id,
-               run.last.addingDays(1).daysThrough(day.addingDays(-1)).allSatisfy({ !calculator.isAbsenceEligible($0) }) {
+               calculator.hasNoEligibleDays(between: run.last, and: day) {
                 current?.last = day
                 current?.days += counted
             } else {

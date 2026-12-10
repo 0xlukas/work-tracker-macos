@@ -161,6 +161,8 @@ struct CallPanelView: View {
     @State private var departmentPicked = false
     @State private var note = ""
     @State private var solvedByMe = false
+    /// Cached suggestions built from `recentCalls`, not recomputed on every keystroke.
+    @State private var suggestions = CallSuggestions(calls: [])
     /// Return in the caller field moves on to the topic, and from there to the note.
     @State private var topicFocusRequest = 0
     @FocusState private var noteFocused: Bool
@@ -189,7 +191,6 @@ struct CallPanelView: View {
     private let fieldWidth: CGFloat = 300
 
     var body: some View {
-        let suggestions = CallSuggestions(calls: recentCalls)
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label(tr("Log a Call"), systemImage: "phone.fill")
@@ -280,6 +281,15 @@ struct CallPanelView: View {
         .padding(.top, 18)
         .padding(.bottom, 16)
         .frame(width: Self.width)
+        .onAppear {
+            suggestions = CallSuggestions(calls: recentCalls)
+        }
+        .onChange(of: recentCalls.count) {
+            suggestions = CallSuggestions(calls: recentCalls)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            suggestions = CallSuggestions(calls: recentCalls)
+        }
         .onChange(of: caller) {
             // The department this caller's calls usually concern, until one is picked.
             guard !departmentPicked else { return }

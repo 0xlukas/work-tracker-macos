@@ -313,9 +313,7 @@ private struct CallsReport: View {
 
     @State private var editing: PhoneCall?
     @State private var renaming: Renaming?
-    @State private var renameText = ""
     @State private var statusMessage: String?
-    @State private var exportError: String?
 
     struct Renaming: Identifiable {
         let name: String
@@ -359,9 +357,13 @@ private struct CallsReport: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 40)
                 } else {
-                    // Redrawn each minute, so the comparison follows the clock.
-                    TimelineView(.everyMinute) { context in
-                        summaryCards(total, now: context.date)
+                    if period.previous != nil && period.contains(Date()) {
+                        // Redrawn each minute while the period is under way, so the comparison follows the clock.
+                        TimelineView(.everyMinute) { context in
+                            summaryCards(total, now: context.date)
+                        }
+                    } else {
+                        summaryCards(total, now: Date())
                     }
 
                     if !shown.isEmpty {
@@ -395,25 +397,19 @@ private struct CallsReport: View {
         }
         .toolbar {
             ToolbarItem {
-                exportMenu(shown)
+                CallsExportMenu(
+                    shown: shown,
+                    period: period,
+                    scopeTitle: scopeTitle,
+                    hasShownCalls: !calls.isEmpty,
+                    onCopy: copyForAI
+                )
             }
         }
         .sheet(item: $editing) { call in
             CallEditSheet(call: call)
         }
-        .alert(tr("Rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
-               presenting: renaming) { renaming in
-            TextField(tr("Name"), text: $renameText)
-            Button(tr("Rename")) { rename(renaming) }
-            Button(tr("Cancel"), role: .cancel) {}
-        } message: { renaming in
-            Text(tr("Renames “%@” in every call. A name that’s already used combines the two.", renaming.name))
-        }
-        .alert(tr("Export failed"), isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
-            Button(tr("OK")) {}
-        } message: {
-            Text(exportError ?? "")
-        }
+        .modifier(CallRenameAlert(renaming: $renaming, onCommit: rename))
         .task(id: statusMessage) {
             guard statusMessage != nil else { return }
             try? await Task.sleep(for: .seconds(4))
@@ -741,7 +737,6 @@ private struct CallsReport: View {
                     }
                     if renames && !group.name.isEmpty {
                         Button(tr("Rename…")) {
-                            renameText = group.name
                             renaming = Renaming(name: group.name, field: field)
                         }
                     }
@@ -789,42 +784,14 @@ private struct CallsReport: View {
         }
     }
 
-    // MARK: - Export
-
-    /// The calls shown, or every call there is.
-    private func exportMenu(_ shown: [PhoneCall]) -> some View {
-        let everything = (try? modelContext.fetchCount(FetchDescriptor<PhoneCall>())) ?? 0
-        return Menu {
-            Section(tr("Shown: %@", scopeTitle)) {
-                Button(tr("Copy for AI Chat")) { copyForAI(shown, scope: scopeTitle, days: period.daysSoFar()) }
-                Button(tr("Save as Markdown…")) { save(markdown: shown, scope: scopeTitle, days: period.daysSoFar()) }
-                Button(tr("Save as CSV…")) { save(csv: shown, scope: scopeTitle) }
-            }
-            .disabled(shown.isEmpty)
-            Section(tr("All Calls")) {
-                Button(tr("Copy All for AI Chat")) { copyForAI(allCalls(), scope: tr("All time")) }
-                Button(tr("Save All as Markdown…")) { save(markdown: allCalls(), scope: tr("All time")) }
-                Button(tr("Save All as CSV…")) { save(csv: allCalls(), scope: tr("All time")) }
-            }
-            .disabled(everything == 0)
-            Divider()
-            Picker(tr("CSV format"), selection: Binding(get: { preferences.csvFormat }, set: { preferences.csvFormat = $0 })) {
-                ForEach(CSVFormat.allCases) { Text($0.title).tag($0) }
-            }
-        } label: {
-            Label(tr("Export"), systemImage: "square.and.arrow.up")
-        }
-        .help(tr("Copy or save the calls shown or all calls, e.g. to ask an AI about them"))
-    }
-
     private func allCalls() -> [PhoneCall] {
         (try? modelContext.fetch(FetchDescriptor<PhoneCall>(sortBy: [SortDescriptor(\.date)]))) ?? []
     }
 
     // MARK: - Actions
 
-    private func rename(_ renaming: Renaming) {
-        let name = CallNames.trimmed(renameText)
+    private func rename(_ renaming: Renaming, to newText: String) {
+        let name = CallNames.trimmed(newText)
         guard !name.isEmpty else { return }
         CallLog.rename(renaming.name, to: name, field: renaming.field, context: modelContext)
         // Keep showing the renamed caller or topic.
@@ -841,6 +808,89 @@ private struct CallsReport: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(CallExport.markdown(calls, scope: scope, days: days), forType: .string)
         withAnimation { statusMessage = tr("Copied %lld calls. Paste them into an AI chat and ask away.", calls.count) }
+    }
+}
+
+/// Isolated rename alert so typing in the text field never recalculates `CallsReport`.
+private struct CallRenameAlert: ViewModifier {
+    @Binding var renaming: CallsReport.Renaming?
+    let onCommit: (CallsReport.Renaming, String) -> Void
+    @State private var text = ""
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: renaming?.name) { _, newValue in
+                if let newValue { text = newValue }
+            }
+            .alert(tr("Rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+                   presenting: renaming) { item in
+                TextField(tr("Name"), text: $text)
+                Button(tr("Rename")) { onCommit(item, text) }
+                Button(tr("Cancel"), role: .cancel) {}
+            } message: { item in
+                Text(tr("Renames “%@” in every call. A name that’s already used combines the two.", item.name))
+            }
+    }
+}
+
+/// Isolated export menu owning its `hasAnyCalls` check (off `body`) and export error alert.
+private struct CallsExportMenu: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(Preferences.self) private var preferences
+    let shown: [PhoneCall]
+    let period: CallPeriod
+    let scopeTitle: String
+    let hasShownCalls: Bool
+    let onCopy: ([PhoneCall], String, ClosedRange<Date>?) -> Void
+
+    @State private var hasAnyCalls = false
+    @State private var exportError: String?
+
+    var body: some View {
+        Menu {
+            Section(tr("Shown: %@", scopeTitle)) {
+                Button(tr("Copy for AI Chat")) { onCopy(shown, scopeTitle, period.daysSoFar()) }
+                Button(tr("Save as Markdown…")) { save(markdown: shown, scope: scopeTitle, days: period.daysSoFar()) }
+                Button(tr("Save as CSV…")) { save(csv: shown, scope: scopeTitle) }
+            }
+            .disabled(shown.isEmpty)
+            Section(tr("All Calls")) {
+                Button(tr("Copy All for AI Chat")) { onCopy(allCalls(), tr("All time"), nil) }
+                Button(tr("Save All as Markdown…")) { save(markdown: allCalls(), scope: tr("All time")) }
+                Button(tr("Save All as CSV…")) { save(csv: allCalls(), scope: tr("All time")) }
+            }
+            .disabled(!hasAnyCalls)
+            Divider()
+            Picker(tr("CSV format"), selection: Binding(get: { preferences.csvFormat }, set: { preferences.csvFormat = $0 })) {
+                ForEach(CSVFormat.allCases) { Text($0.title).tag($0) }
+            }
+        } label: {
+            Label(tr("Export"), systemImage: "square.and.arrow.up")
+        }
+        .help(tr("Copy or save the calls shown or all calls, e.g. to ask an AI about them"))
+        .task(id: hasShownCalls) {
+            refreshHasAnyCalls()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+            refreshHasAnyCalls()
+        }
+        .alert(tr("Export failed"), isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+            Button(tr("OK")) {}
+        } message: {
+            Text(exportError ?? "")
+        }
+    }
+
+    private func refreshHasAnyCalls() {
+        if hasShownCalls {
+            hasAnyCalls = true
+        } else {
+            hasAnyCalls = ((try? modelContext.fetchCount(FetchDescriptor<PhoneCall>())) ?? 0) > 0
+        }
+    }
+
+    private func allCalls() -> [PhoneCall] {
+        (try? modelContext.fetch(FetchDescriptor<PhoneCall>(sortBy: [SortDescriptor(\.date)]))) ?? []
     }
 
     private func save(markdown calls: [PhoneCall], scope: String, days: ClosedRange<Date>? = nil) {

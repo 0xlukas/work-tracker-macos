@@ -70,18 +70,33 @@ struct EvenGrid: Layout {
     var minItemWidth: CGFloat = 180
     var spacing: CGFloat = 12
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct Cache {
+        var measuredWidth: CGFloat = .nan
+        var columns: Int = 1
+        var itemWidth: CGFloat = 0
+        var rowHeights: [CGFloat] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.measuredWidth = .nan
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let width = finite(proposal.width)
             ?? CGFloat(subviews.count) * minItemWidth + CGFloat(max(subviews.count - 1, 0)) * spacing
-        let heights = rowHeights(width: width, subviews: subviews)
+        measure(width: width, subviews: subviews, cache: &cache)
+        let heights = cache.rowHeights
         return CGSize(width: width, height: heights.reduce(0, +) + CGFloat(max(heights.count - 1, 0)) * spacing)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let columns = columnCount(subviews.count, width: bounds.width)
-        let itemWidth = itemWidth(columns: columns, width: bounds.width)
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        measure(width: bounds.width, subviews: subviews, cache: &cache)
+        let columns = cache.columns
+        let itemWidth = cache.itemWidth
         var y = bounds.minY
-        for (row, height) in rowHeights(width: bounds.width, subviews: subviews).enumerated() {
+        for (row, height) in cache.rowHeights.enumerated() {
             for column in 0..<columns {
                 let index = row * columns + column
                 guard index < subviews.count else { break }
@@ -103,10 +118,15 @@ struct EvenGrid: Layout {
         max((width - CGFloat(columns - 1) * spacing) / CGFloat(columns), 0)
     }
 
-    private func rowHeights(width: CGFloat, subviews: Subviews) -> [CGFloat] {
+    private func measure(width: CGFloat, subviews: Subviews, cache: inout Cache) {
+        if cache.measuredWidth == width { return }
         let columns = columnCount(subviews.count, width: width)
-        let proposal = ProposedViewSize(width: itemWidth(columns: columns, width: width), height: nil)
-        return stride(from: 0, to: subviews.count, by: columns).map { start in
+        let itemWidth = itemWidth(columns: columns, width: width)
+        let proposal = ProposedViewSize(width: itemWidth, height: nil)
+        cache.measuredWidth = width
+        cache.columns = columns
+        cache.itemWidth = itemWidth
+        cache.rowHeights = stride(from: 0, to: subviews.count, by: columns).map { start in
             subviews[start..<min(start + columns, subviews.count)].map { $0.sizeThatFits(proposal).height }.max() ?? 0
         }
     }
